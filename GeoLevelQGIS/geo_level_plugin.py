@@ -255,6 +255,12 @@ class _LineClassValidator:
         from core_logic.validators import validate_lines
         return validate_lines(lines, self.project_class)
 
+    def get_summary(self, results):
+        """Same summary as BatchValidator.get_summary (Validate All)."""
+        from core_logic.validators import BatchValidator
+        from core_logic.engine.network_prep import class_number
+        return BatchValidator(leveling_class=class_number(self.project_class)).get_summary(results)
+
 
 class _frozen_canvas:
     """Context manager: freeze the map canvas, refresh once on exit."""
@@ -350,10 +356,11 @@ class GeoLevelPlugin:
         proj_menu = self._menu.addMenu("Project / פרויקט")
         proj_menu.addAction("New Project / פרויקט חדש").triggered.connect(self._new_project)
         proj_menu.addSeparator()
-        proj_menu.addAction("Open / Load Files…").triggered.connect(self._open_files_dialog)
+        proj_menu.addAction("Open / Load Files or Project (.glp / .gpkg)…").triggered.connect(
+            self._open_files_dialog)
         proj_menu.addSeparator()
-        proj_menu.addAction("Save Project…").triggered.connect(self._save_project)
-        proj_menu.addAction("Load Project…").triggered.connect(self._load_project)
+        proj_menu.addAction("Save Project As (.glp / .gpkg)…").triggered.connect(self._save_project)
+        proj_menu.addAction("Load Project (.glp / .gpkg)…").triggered.connect(self._load_project)
         proj_menu.addSeparator()
         proj_menu.addAction("Export Results (REZ / GeoJSON)…").triggered.connect(self._export_results)
         proj_menu.addAction("Export Project as ZIP…").triggered.connect(self._export_project_zip)
@@ -430,6 +437,7 @@ class GeoLevelPlugin:
         self.dock.adjust_line_requested.connect(self._adjust_single_line)
         self.dock.lsa_requested.connect(lambda: self._run_lsa())
         self.dock.files_added.connect(self._process_files)
+        self.dock.project_open_requested.connect(self._open_project_file)
         self.dock.double_runs_requested.connect(self._detect_double_runs)
         self.dock.loops_requested.connect(self._detect_loops)
         self.dock.override_changed.connect(self._on_override_changed)
@@ -559,25 +567,40 @@ class GeoLevelPlugin:
     # File loading / processing
     # ------------------------------------------------------------------
 
+    _MEASUREMENT_FILTER = ("*.DAT *.dat *.RAW *.raw *.GSI *.gsi *.rez *.REZ "
+                           "*.FA0 *.fa0 *.FA1 *.fa1")
+    _PROJECT_FILTER = "*.glp *.GLP *.gpkg *.GPKG"
+
     def _open_files_dialog(self):
-        from geo_level_dialog import GeoLevelDialog
-        dlg = GeoLevelDialog(self.iface.mainWindow())
-        if not dlg.exec_():
+        """Project -> Open / Load Files or Project: measurement files are added
+        to the open project (a new one when nothing is loaded); a .glp or
+        .gpkg opens that project."""
+        paths, _ = QFileDialog.getOpenFileNames(
+            self.iface.mainWindow(), "Open / Load Files or Project",
+            self._project_dir or self._last_parent_dir or "",
+            f"Measurement files and projects ({self._MEASUREMENT_FILTER} {self._PROJECT_FILTER});;"
+            f"Measurement files ({self._MEASUREMENT_FILTER});;"
+            "Geo Level project (*.glp *.gpkg);;Project GeoPackage (*.gpkg);;"
+            "Project file (*.glp);;All files (*)")
+        if paths:
+            self._open_paths(paths)
+
+    def _open_paths(self, paths):
+        """Route chosen / dropped paths: a project file (.glp / .gpkg) opens
+        that project, measurement files go through the load pipeline."""
+        projects = [p for p in paths if os.path.splitext(p)[1].lower() in (".glp", ".gpkg")]
+        files = [p for p in paths if p not in projects]
+        if projects:
+            if len(projects) > 1 or files:
+                QMessageBox.information(
+                    self.iface.mainWindow(), "Geo Level Gravi",
+                    "Open one project (.glp or .gpkg) at a time.\n"
+                    f"Opening {os.path.basename(projects[0])}; the other files were ignored.")
+            self._open_project_file(projects[0])
             return
-        file_paths     = dlg.get_file_paths()
-        leveling_class = dlg.get_selected_class()
-        output_dir     = dlg.get_output_dir()
-        if not file_paths:
-            QMessageBox.warning(self.iface.mainWindow(), "Geo Level Gravi",
-                                "No input files selected.")
-            return
-        if not output_dir:
-            QMessageBox.warning(self.iface.mainWindow(), "Geo Level Gravi",
-                                "No output directory selected.")
-            return
-        self._last_class = leveling_class
-        self._last_output_dir = output_dir
-        self._process_files(file_paths, leveling_class, output_dir)
+        if files:
+            cls = (self.dock.get_selected_class() if self.dock else None) or self._last_class
+            self._process_files(files, cls, "")
 
     def _process_files(self, file_paths, leveling_class=None, output_dir=None):
         """Core parse -> validate -> export pipeline. Appends new files, deduplicates."""
@@ -784,6 +807,8 @@ class GeoLevelPlugin:
         self._log_elapsed("Map layers + GeoPackage", _t_map)
         if not self._glp_path and self._project_dir and self._project_name:
             self._write_glp(os.path.join(self._project_dir, self._project_name + ".glp"))
+        else:
+            self._update_glp()             # files added to an open project
         self._show_dock()
         self.dock.load_lines(self._lines, self._val_results)
         self._log_elapsed("Load files (total)", _t_load)
@@ -992,37 +1017,67 @@ class GeoLevelPlugin:
     # ------------------------------------------------------------------
 
     def _save_project(self):
+        """Project -> Save Project As: a .glp pointer (next to the project
+        GeoPackage) or the whole project as a .gpkg (Save As: the project
+        then continues in that GeoPackage)."""
         if not self._lines:
             QMessageBox.information(self.iface.mainWindow(), "Save Project",
                                     "No lines loaded to save.")
             return
-        if self._glp_path:
-            default_path = self._glp_path
-        else:
-            from core_logic.project_naming import make_project_name, project_folder
-            if not self._project_name:
-                self._set_project_name(make_project_name("GeoLevel"))
-            folder = self._project_dir
-            if not folder:
-                base = self._last_output_dir or self._default_output_dir() or _PROJECTS_DIR
-                folder = project_folder(base, self._project_name)
-                self._set_project_dir(folder)
-            default_path = os.path.join(folder, self._project_name + ".glp")
-        path, _ = QFileDialog.getSaveFileName(
-            self.iface.mainWindow(), "Save Project",
-            default_path, "Geo Level Project (*.glp)"
-        )
+        from core_logic.project_naming import make_project_name, project_folder
+        if not self._project_name:
+            self._set_project_name(make_project_name("GeoLevel"))
+        folder = self._project_dir
+        if not folder:
+            base = self._last_output_dir or self._default_output_dir() or _PROJECTS_DIR
+            folder = project_folder(base, self._project_name)
+            self._set_project_dir(folder)
+        start = self._glp_path or os.path.join(folder, self._project_name + ".glp")
+        path, flt = QFileDialog.getSaveFileName(
+            self.iface.mainWindow(), "Save Project As", start,
+            "Geo Level project file (*.glp);;Project GeoPackage (*.gpkg)")
         if not path:
             return
-        gpkg = self._write_glp(path, refresh=True)
-        msg = f"Project saved: {path}"
-        if not gpkg:
-            msg += "  (GeoPackage could not be written - reload will re-parse files)"
+        ext = os.path.splitext(path)[1].lower()
+        if ext not in (".glp", ".gpkg"):
+            ext = ".gpkg" if "gpkg" in (flt or "") else ".glp"
+            path += ext
+        if ext == ".gpkg":
+            written = self._save_project_gpkg(path)
+            ok = bool(written)
+            msg = (f"Project saved as GeoPackage: {written}" if ok else
+                   "The GeoPackage could not be written (see the Log tab).")
+        else:
+            gpkg = self._write_glp(path, refresh=True)
+            ok = bool(gpkg)
+            msg = f"Project saved: {path}"
+            if not gpkg:
+                msg += "  (GeoPackage could not be written - reload will re-parse files)"
+        if self.dock:
+            self.dock.log(msg, level="INFO" if ok else "WARNING")
         self.iface.messageBar().pushMessage("Geo Level Gravi", msg,
-                                            level=Qgis.Success if gpkg else Qgis.Warning,
+                                            level=Qgis.Success if ok else Qgis.Warning,
                                             duration=5)
 
-    def _write_glp(self, path: str, refresh: bool = False) -> str:
+    def _save_project_gpkg(self, path: str) -> str:
+        """Write the complete project (map layers + lv_* tables) to *path*.
+        Same file as the open project: tables refreshed in place.  Another
+        file: written there and the project continues in it (the open .glp,
+        if any, is re-pointed to it)."""
+        same = bool(self._gpkg_path) and (os.path.normcase(os.path.abspath(path))
+                                          == os.path.normcase(os.path.abspath(self._gpkg_path)))
+        if same:
+            return self._refresh_gpkg_tables()
+        if os.path.exists(path):
+            try:
+                os.remove(path)        # the dialog already confirmed overwriting
+            except OSError as exc:
+                QMessageBox.warning(self.iface.mainWindow(), "Save Project",
+                                    f"Cannot replace {path}:\n{exc}")
+                return ""
+        return self._persist_to_gpkg(target=path)
+
+    def _write_glp(self, path: str, refresh: bool = False, quiet: bool = False) -> str:
         """Write the .glp pointer file (class, output folder, relative GPKG
         path, source files, Point Settings).  refresh=True first rewrites the
         GeoPackage tables.  Returns the GPKG path ("" when there is none)."""
@@ -1062,19 +1117,31 @@ class GeoLevelPlugin:
         self._glp_path = os.path.abspath(path)
         if not self._project_name:
             self._set_project_name(os.path.splitext(os.path.basename(path))[0])
-        if self.dock:
+        if self.dock and not quiet:
             self.dock.log(f"Project file written: {self._glp_path}")
         return gpkg
 
     def _load_project(self):
         path, _ = QFileDialog.getOpenFileName(
-            self.iface.mainWindow(), "Load Project",
-            self._last_parent_dir or _PROJECTS_DIR,
-            "Geo Level Project (*.glp *.gpkg);;Project file (*.glp);;"
-            "Project GeoPackage (*.gpkg)"
+            self.iface.mainWindow(), "Load Project (.glp / .gpkg)",
+            self._project_dir or self._last_parent_dir or _PROJECTS_DIR,
+            "Geo Level project (*.glp *.gpkg);;Project GeoPackage (*.gpkg);;"
+            "Project file (*.glp)"
         )
-        if not path:
-            return
+        if path:
+            self._open_project_file(path)
+
+    def _open_project_file(self, path: str):
+        """Open a project from its .glp pointer or directly from its .gpkg."""
+        if self._lines:
+            reply = QMessageBox.question(
+                self.iface.mainWindow(), "Open Project",
+                "Close the current project and open\n" + os.path.basename(path) + "?\n\n"
+                "The current project is already saved in its GeoPackage.",
+                QMessageBox.Yes | QMessageBox.No, QMessageBox.Yes)
+            if reply != QMessageBox.Yes:
+                return
+            self._autosave_gpkg()
         from geo_level_gpkg import is_network_path
         if is_network_path(path) or not os.path.isfile(path):
             return
@@ -1324,7 +1391,7 @@ class GeoLevelPlugin:
                 return False
         return True
 
-    def _persist_to_gpkg(self) -> str:
+    def _persist_to_gpkg(self, target: str = "") -> str:
         """Write the current map layers + lines into the project GeoPackage and
         replace the map layers with GPKG-backed ones.  Returns the GPKG path
         ("" on failure - the map then keeps equivalent in-memory layers)."""
@@ -1366,8 +1433,11 @@ class GeoLevelPlugin:
             output_dir, (self._project_name + ".gpkg") if self._project_name
             else gp.DEFAULT_GPKG_NAME)
         stem, ext = os.path.splitext(default)
-        candidates = [self._gpkg_path or default]
-        candidates += [f"{stem}_{n}{ext}" for n in range(1, 50)]
+        if target:
+            candidates = [target]          # Save As: exactly that file
+        else:
+            candidates = [self._gpkg_path or default]
+            candidates += [f"{stem}_{n}{ext}" for n in range(1, 50)]
         meta = self._gpkg_meta()
         previous = self._gpkg_path
         written = ""
@@ -1446,6 +1516,18 @@ class GeoLevelPlugin:
         except Exception:
             QgsMessageLog.logMessage("GeoPackage autosave failed: " + traceback.format_exc(),
                                      "GeoLevelPlugin", level=Qgis.Warning)
+            return
+        self._update_glp()
+
+    def _update_glp(self) -> None:
+        """Keep the open .glp current (files list, class, method) - it is a
+        small JSON pointer, rewritten after every saved change."""
+        if self._glp_path and os.path.isfile(self._glp_path):
+            try:
+                self._write_glp(self._glp_path, refresh=False, quiet=True)
+            except Exception:
+                QgsMessageLog.logMessage("Updating the .glp failed: " + traceback.format_exc(),
+                                         "GeoLevelPlugin", level=Qgis.Warning)
 
     def _refresh_gpkg_tables(self) -> str:
         """Bring the GeoPackage up to date before saving the .glp.
@@ -1891,6 +1973,7 @@ class GeoLevelPlugin:
             if self.dock:
                 self.dock.show_analysis_result(val_msg)
                 self.dock.log("Validate All completed.")
+            self._autosave_gpkg()
         except Exception as exc:
             QgsMessageLog.logMessage(traceback.format_exc(), "GeoLevelPlugin",
                                      level=Qgis.Critical)

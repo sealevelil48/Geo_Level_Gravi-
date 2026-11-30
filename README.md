@@ -73,7 +73,9 @@ is used first to place points.
 
 ## Typical workflow
 
-1. **Open / Load Files…**, **+ Add Files**, or drag files/folders onto the
+1. **Open / Load Files or Project…** (measurement files, or a `.glp` / `.gpkg`
+   to open that project), **+ Add Files**, or drag files/folders (or a project
+   file) onto the
    Leveling Lines list; choose the class (H1–H6).
 2. **Point Verification**: confirm or pick the DB point for each open ID.
    Use *Search DB* when the right point is not listed; choose *Decide later*
@@ -82,7 +84,10 @@ is used first to place points.
 4. **Network Adjustment (LSA)** → *Prepare (Steps 1–2)* → choose fixed points
    → *Run Adjustment* → *Apply to Map* / *Export FA0* / *Export FA1* / *PDF Report*.
 5. The project is saved automatically in its folder (`.gpkg`, `.glp`,
-   `.log`); reopen it with *Load Project…* (the `.glp` or the `.gpkg`).
+   `.log`) after **every change** — adding files, toggles, class/method,
+   Validate All, point edits, Apply to Map. Reopen it with *Load Project
+   (.glp / .gpkg)…*; *Save Project As (.glp / .gpkg)…* saves a `.glp` pointer
+   or the whole project as a new `.gpkg` (the project then continues in it).
 
 ---
 

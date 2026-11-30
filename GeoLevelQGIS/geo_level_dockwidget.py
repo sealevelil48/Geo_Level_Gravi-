@@ -68,7 +68,7 @@ class _DropListWidget(QListWidget):
         self.setAcceptDrops(True)
         self.setDragDropMode(QAbstractItemView.DropOnly)
         self.setToolTip("Drag measurement files (.DAT .RAW .GSI .FA0 .FA1 .rez) or "
-                        "folders here, or use + Add Files")
+                        "folders here, or a project (.glp / .gpkg) to open it")
 
     @staticmethod
     def _local_paths(event):
@@ -136,6 +136,8 @@ class GeoLevelDockWidget(QDockWidget):
     project_class_changed = pyqtSignal(str)
     # project measure method chosen in the dock ("BF" | "BFFB" | "BBFF")
     project_method_changed = pyqtSignal(str)
+    # a project file (.glp / .gpkg) was dropped on the list
+    project_open_requested = pyqtSignal(str)
     # every dock log() entry (level, source, text) - the project .log file
     log_written = pyqtSignal(str, str, str)
 
@@ -720,12 +722,19 @@ class GeoLevelDockWidget(QDockWidget):
         """Dropped files / folders: same pipeline as "+ Add Files" (parse,
         Point Verification, layers, GeoPackage).  The output folder is the
         project's current one; the plugin asks only when there is none."""
+        projects = [p for p in paths if os.path.isfile(p)
+                    and os.path.splitext(p)[1].lower() in (".glp", ".gpkg")]
+        if projects:
+            self.log(f"Dropped project file: {os.path.basename(projects[0])}")
+            self.project_open_requested.emit(projects[0])
+            return
         files = collect_measurement_files(paths)
         if not files:
             QMessageBox.information(
                 self, "Geo Level Gravi",
                 "No supported measurement files were dropped.\n"
-                "Supported: .DAT .RAW .GSI .FA0 .FA1 .rez (or folders containing them).")
+                "Supported: .DAT .RAW .GSI .FA0 .FA1 .rez (or folders containing them),\n"
+                "or a project file (.glp / .gpkg) to open it.")
             return
         self.log(f"Dropped {len(files)} file(s): "
                  + ", ".join(os.path.basename(f) for f in files[:8])
