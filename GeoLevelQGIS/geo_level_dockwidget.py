@@ -68,7 +68,7 @@ class _DropListWidget(QListWidget):
         self.setAcceptDrops(True)
         self.setDragDropMode(QAbstractItemView.DropOnly)
         self.setToolTip("Drag measurement files (.DAT .RAW .GSI .FA0 .FA1 .rez) or "
-                        "folders here, or a project (.glp / .gpkg) to open it")
+                        "folders here, or a project (.gpkg) to open it")
 
     @staticmethod
     def _local_paths(event):
@@ -734,7 +734,7 @@ class GeoLevelDockWidget(QDockWidget):
                 self, "Geo Level Gravi",
                 "No supported measurement files were dropped.\n"
                 "Supported: .DAT .RAW .GSI .FA0 .FA1 .rez (or folders containing them),\n"
-                "or a project file (.glp / .gpkg) to open it.")
+                "or a project file (.gpkg) to open it.")
             return
         self.log(f"Dropped {len(files)} file(s): "
                  + ", ".join(os.path.basename(f) for f in files[:8])

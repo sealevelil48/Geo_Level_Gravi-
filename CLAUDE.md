@@ -22,6 +22,7 @@ python tests/test_point_resolution.py
 python tests/test_gpkg_roundtrip.py
 python tests/test_vuln.py
 python tests/test_log_and_drop.py      # Log tab capture/export + drag-and-drop collection
+python tests/test_plan_gpkg.py         # planning GeoPackage + 20-char project name
 
 # Deploy to QGIS (Windows): mirror-copies GeoLevelQGIS/ into the default profile
 deploy.bat
@@ -59,6 +60,8 @@ deploy.bat
 | `geo_level_settings_dialog.py` | `GeoLevelSettingsDialog` — editable H1-H6 parameters table |
 | `geo_level_enhanced_lsa_dialog.py` | `GeoLevelEnhancedLSADialog` — the single adjustment window (network + single line, Steps 1–2, exports) |
 | `geo_level_reporter.py` | `GeoLevelReporter` — PDF report generator via QPrinter |
+| `geo_level_new_project_dialog.py` | New Project dialog: name (≤ 20 chars → folder `<name>_DD_MM_YYYY_H_MM`), save folder, survey start/end dates, CLASS, METHOD |
+| `geo_level_plan.py` | Planning layers of the project GeoPackage `<project>.gpkg` (sqlite3 only): empty `plan_points` / `plan_lines` in EPSG:2039 + `project_info` table; copies `templates/plan_template.gpkg` (stub) when present |
 | `geo_level_log.py` | Unified Log tab: `LogHub` (thread-safe Qt signal), `PluginLogCapture` (plugin Python loggers + QgsMessageLog tags `GeoLevelPlugin`/`GeoLevel`/`LSA`), `timed`, `write_log_file` |
 | `core_logic/` | Full copy of the geodetic engine (parsers, validators, engine, gis) |
 
@@ -79,16 +82,19 @@ State: `_lines: List[LevelingLine]`, `_val_results`, `_layer: QgsVectorLayer`, `
 | `_zoom_to_line_feature(idx)` | Filters line geometries, scales bbox 1.2×, sets canvas extent |
 | `_run_lsa()` | Launch Enhanced LSA dialog (`GeoLevelEnhancedLSADialog`) with support for Parametric and Conditional adjustment methods → `_apply_lsa_to_layer` |
 | `_apply_lsa_to_layer(result)` | Adds `adj_height` QgsField to point features, populates from `result.adjusted_heights` |
-| `_save_project()` / `_load_project()` | Serialise/deserialise `.glp` JSON in `GeoLevelQGIS/projects/` |
+| `_save_project()` / `_load_project()` | Save As / open the project `.gpkg` (old `.glp` files are only read: `_open_legacy_glp`) |
 | `_show_class_settings()` | Opens `GeoLevelSettingsDialog`, re-runs validation after save |
 
 Menu structure:
 ```
 &Geo Leveling
 ├── Project / פרויקט
-│   ├── Open / Load Files or Project (.glp / .gpkg)…   (_open_files_dialog → _open_paths)
-│   ├── Save Project As (.glp / .gpkg)…               (_save_project; .gpkg → _save_project_gpkg)
-│   ├── Load Project (.glp / .gpkg)…                  (_load_project → _open_project_file)
+│   ├── New Project…                                   (_new_project → dialog, folder, <name>.gpkg with planning layers)
+│   ├── Planning Points / Lines Table                  (_show_plan_table → QGIS attribute table)
+│   ├── Attach Planning GeoPackage…                    (_attach_plan_dialog)
+│   ├── Open / Load Files or Project (.gpkg)…          (_open_files_dialog → _open_paths)
+│   ├── Save Project As (.gpkg)…                      (_save_project → _save_project_gpkg)
+│   ├── Load Project (.gpkg)…                         (_load_project → _open_project_file)
 │   └── Project Properties…
 ├── Analysis / ניתוח
 │   ├── Validate All Lines
@@ -106,6 +112,12 @@ Menu structure:
 ```
 
 **Note**: "Network Adjustment (LSA)" is now unified with the Enhanced LSA engine (supports both Parametric and Conditional adjustment methods). The legacy standard LSA implementation has been deprecated.
+
+### Planning vs execution layers
+
+- New Project creates `<parent>/<name>_DD_MM_YYYY_H_MM/` with `<name>.gpkg` (planning layers) right away - **no `.glp` is written anywhere any more; the `.gpkg` is the whole project**. Measurement results go into the **same** GeoPackage: `write_project_gpkg` sees foreign tables (`foreign_tables`) and replaces only `geo_lines` / `geo_points` / `lv_*` in place (`_write_in_place`), so execution saves never touch `plan_*`. Save As copies the file first (`copy_gpkg`) so the plan travels with it. A GPKG with plan layers and no `lv_lines` opens as a planning-only project.
+- Layer tree: group **תכנון** (`נקודות תכנון`, `קווי תכנון`; Hebrew aliases, Fixed State / CLASS / METHOD value maps) and group **ביצוע** (`Geodetic Results`, `Geodetic Points`, always added through `_add_exec_layer`). Each group toggles on/off as a whole.
+- Every loaded measurement file is recorded in the GPKG (`lv_lines` source paths + `lv_meta.dat_files`), so reopening the `.gpkg` lists all files loaded at any stage. Files stay where they were loaded from (the user copies them into the project folder if wanted). Project → Add Planning Layers (`geo_level_plan.add_plan_tables`) adds empty plan layers to a project started from files. Pending planning edits are committed before the planning layers are removed.
 
 ### `GeoLevelDockWidget` (`geo_level_dockwidget.py`)
 
@@ -226,10 +238,10 @@ Reset to Defaults: calls `mgr.reset_to_defaults()` + `importlib.reload(israel_su
 - Tolerance formula: `T = k × √(distance_km)` where k varies by class (3 mm for H1 to 60 mm for H6).
 - User settings persist to `~/.geodetic_tool/settings.json` and survive between sessions.
 - `filename` attribute is present on GeoJSON line features — required for `_sync_dock_to_map`.
-- **GeoPackage-first state model** (`geo_level_gpkg.py`, schema 2): the project `.gpkg` (default `<output_dir>/geo_level_results.gpkg`) is the authoritative project state — `geo_lines`/`geo_points` map layers plus `lv_lines` (full `LevelingLine` + JSON `validation`), `lv_setups`, `lv_meta` (`leveling_class`, `point_overrides`, `point_origin`, `pid_remap`, `resolved_points` = exact DB record per point / None = estimated, `dat_files`, `output_dir`, `schema_version`). Load Project accepts a `.gpkg` directly or a `.glp`; either way no DAT file is parsed and no DB query runs. Statuses/validation are restored exactly as saved ("saved status wins"; schema-1 files are re-validated then forced back to the saved status). In-memory edits (override/use/direction toggles, class/method, Validate All, point exclusion, class settings, Apply to Map) autosave to the lv_* tables via `_autosave_gpkg`, which also rewrites the open `.glp` (`_update_glp`); adding files rewrites the GPKG and the `.glp`. Save As `.gpkg` = `_persist_to_gpkg(target=path)` (project continues in the new file, `.glp` re-pointed); a `.gpkg`/`.glp` dropped on the list or picked in Open / Load opens the project; Edit Point rewrites the whole GPKG via `_rebuild_map_layers` → `_persist_to_gpkg`. lv_meta is untrusted input: always pass it through `gp.sanitize_meta()`.
-- **Project name & folder** (`core_logic/project_naming.py`): `<Description>_DD_MM_YYYY_H_MM`, description = first file's header title (parsers set `parser.title`; `process_geodetic_data` returns `file_titles`) else the file stem; sanitized for Windows. On the first load of a new project `_start_project_folder` names it and creates `<chosen parent>/<name>/` (`project_folder`, never nested twice); `_project_dir` = `_last_output_dir` = that folder, so GeoJSON/REZ, `<name>.gpkg`, LSA exports, Export Results and Excel all land there; `<name>.glp` is written automatically (`_write_glp`) after the first GPKG write; `<name>.log` is `ProjectLogFile` (fed by LogHub + `dock.log_written`). Opening a `.glp`/`.gpkg` takes name and folder from it. `_export_project_zip` → `zip_folder`. lv_meta / .glp also store `measure_method`.
+- **GeoPackage-first state model** (`geo_level_gpkg.py`, schema 2): the project `.gpkg` (default `<output_dir>/geo_level_results.gpkg`) is the authoritative project state — `geo_lines`/`geo_points` map layers plus `lv_lines` (full `LevelingLine` + JSON `validation`), `lv_setups`, `lv_meta` (`leveling_class`, `point_overrides`, `point_origin`, `pid_remap`, `resolved_points` = exact DB record per point / None = estimated, `dat_files`, `output_dir`, `schema_version`). Load Project opens the `.gpkg` (an old `.glp` is still read once and converted); no DAT file is parsed and no DB query runs. Statuses/validation are restored exactly as saved ("saved status wins"; schema-1 files are re-validated then forced back to the saved status). In-memory edits (override/use/direction toggles, class/method, Validate All, point exclusion, class settings, Apply to Map) autosave to the lv_* tables via `_autosave_gpkg`, adding files rewrites the GPKG execution tables. Save As `.gpkg` = `_persist_to_gpkg(target=path)` (project continues in the new file); a `.gpkg` (or an old `.glp`) dropped on the list or picked in Open / Load opens the project; Edit Point rewrites the whole GPKG via `_rebuild_map_layers` → `_persist_to_gpkg`. lv_meta is untrusted input: always pass it through `gp.sanitize_meta()`.
+- **Project name & folder** (`core_logic/project_naming.py`): `<Description>_DD_MM_YYYY_H_MM`, description = first file's header title (parsers set `parser.title`; `process_geodetic_data` returns `file_titles`) else the file stem; sanitized for Windows. On the first load of a new project `_start_project_folder` names it and creates `<chosen parent>/<name>/` (`project_folder`, never nested twice); `_project_dir` = `_last_output_dir` = that folder, so GeoJSON/REZ, `<name>.gpkg`, LSA exports, Export Results and Excel all land there; `<name>.log` is `ProjectLogFile` (fed by LogHub + `dock.log_written`). Opening a `.gpkg` takes name and folder from it. `_export_project_zip` → `zip_folder`. lv_meta also stores `measure_method`.
 - **Double runs**: `network_prep.analyze_double_runs(lines, project_class)` (Directive G2 App. C) groups used lines by section, first run = forward, δ = ΔH_fwd + ΔH_ret (spread for >2 runs) vs k·√L (L one direction = mean length, class = `line.leveling_class` or project), mean = (ΔH_fwd − ΔH_ret)/2; built on `merge_observations` so it equals LSA Step 1. `tolerance_mm` reads k from the live `CLASS_REGISTRY` (Class Parameters edits apply). Tested against the App. C worked example in `core_logic/tests/test_double_runs.py`.
-- `.glp` (v2, JSON in `GeoLevelQGIS/projects/`) is a pointer: `{version, class, output_dir, gpkg (relative), files[], point_overrides}`. `files[]` is the legacy fallback when the GPKG is missing; `_repoint_glp` updates `gpkg` if a locked file forced a `*_N.gpkg` name.
+- `.glp` (old JSON pointer `{version, class, output_dir, gpkg, files[], point_overrides}`) is **no longer written**. `_open_legacy_glp` still reads one: its GPKG is opened, else `files[]` are re-parsed into a new `<name>.gpkg`; the `.glp` is left untouched. Create Joint Project reads `.gpkg` projects (`lv_meta.dat_files`) or old `.glp` files and loads their files into the open project.
 - Live registry patching: `GeoLevelSettingsDialog` patches `CLASS_REGISTRY_BY_NAME` objects in-memory so validators immediately use new k values without QGIS restart.
 - Validation re-run after settings change: plugin re-runs `BatchValidator` and calls `dock.load_lines` to refresh dock list colours.
 - `select_line_by_filename` blocks signals during programmatic selection to avoid re-triggering zoom.

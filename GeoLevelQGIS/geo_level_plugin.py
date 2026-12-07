@@ -311,16 +311,14 @@ class GeoLevelPlugin:
         self._pending_pid_remap = {}         # Point ID remaps from resolution dialog
         self._pending_marker_pids = {}       # Marker PIDs (estimate/pkt) from resolution
         self._pending_excluded = set()       # Field PIDs excluded in the resolution dialog
-        self._pending_unuse = set()          # PIDs excluded via Point Settings (.glp)
+        self._pending_unuse = set()          # PIDs excluded via Point Settings
         # Point Settings: engineer's DB choices keyed by ORIGINAL field point ID
-        # (persisted in .glp so a reload re-applies them without asking again)
+        # (persisted in the GPKG so a reload re-applies them without asking again)
         self._point_overrides = {}
         # current (possibly renamed) point name -> original field point ID
         self._point_origin = {}
         # GeoPackage holding the current project's layers + line/setup tables
         self._gpkg_path = ""
-        # .glp file that points at _gpkg_path ("" = none / opened .gpkg directly)
-        self._glp_path = ""
         # Known heights read from .FA0 / .FA1 files {point_id: height}
         self._file_benchmarks = {}
         self._file_approx = {}           # approximate heights listed in FA0 / FA1
@@ -329,9 +327,17 @@ class GeoLevelPlugin:
         self._log_hub = None
         self._log_capture = None
         # "<Description>_DD_MM_YYYY_H_MM" - set when a new project gets its
-        # first files, or from the .glp / .gpkg name when a project is opened
+        # first files, or from the .gpkg name when a project is opened
         self._project_name = ""
         self._project_dir = ""            # <parent>/<project name>/ - all project files
+        # GeoPackage holding the planning layers (plan_points / plan_lines,
+        # edited by the planner, "תכנון" group).  For a New Project it is the
+        # project GeoPackage <project dir>/<name>.gpkg itself - the execution
+        # layers are written into the same file, one table at a time.
+        self._plan_gpkg = ""
+        # Details entered in the New Project dialog (title, survey dates,
+        # class, method) - see geo_level_plan.INFO_KEYS
+        self._project_info = {}
         self._last_parent_dir = ""        # where the last project folder was created
         from geo_level_log import ProjectLogFile
         self._project_log = ProjectLogFile()   # <project dir>/<name>.log
@@ -356,11 +362,18 @@ class GeoLevelPlugin:
         proj_menu = self._menu.addMenu("Project / פרויקט")
         proj_menu.addAction("New Project / פרויקט חדש").triggered.connect(self._new_project)
         proj_menu.addSeparator()
-        proj_menu.addAction("Open / Load Files or Project (.glp / .gpkg)…").triggered.connect(
+        proj_menu.addAction("Planning Points Table / טבלת נקודות תכנון").triggered.connect(
+            lambda _=False: self._show_plan_table("points"))
+        proj_menu.addAction("Planning Lines Table / טבלת קווי תכנון").triggered.connect(
+            lambda _=False: self._show_plan_table("lines"))
+        proj_menu.addAction("Add Planning Layers / הוספת שכבות תכנון").triggered.connect(
+            self._add_plan_layers_to_project)
+        proj_menu.addSeparator()
+        proj_menu.addAction("Open / Load Files or Project (.gpkg)…").triggered.connect(
             self._open_files_dialog)
         proj_menu.addSeparator()
-        proj_menu.addAction("Save Project As (.glp / .gpkg)…").triggered.connect(self._save_project)
-        proj_menu.addAction("Load Project (.glp / .gpkg)…").triggered.connect(self._load_project)
+        proj_menu.addAction("Save Project As (.gpkg)…").triggered.connect(self._save_project)
+        proj_menu.addAction("Load Project (.gpkg)…").triggered.connect(self._load_project)
         proj_menu.addSeparator()
         proj_menu.addAction("Export Results (REZ / GeoJSON)…").triggered.connect(self._export_results)
         proj_menu.addAction("Export Project as ZIP…").triggered.connect(self._export_project_zip)
@@ -506,7 +519,7 @@ class GeoLevelPlugin:
 
     def _start_project_folder(self, parent_dir, file_paths, file_titles=None) -> str:
         """Name the new project and create ``<parent>/<name>/``; returns the
-        folder.  Everything of the project (.glp, .gpkg, GeoJSON, REZ,
+        folder.  Everything of the project (.gpkg, GeoJSON, REZ,
         FA0/FA1/PDF exports, <name>.log) is written there."""
         from core_logic.project_naming import project_folder
         self._ensure_project_name(file_paths, file_titles)
@@ -573,15 +586,14 @@ class GeoLevelPlugin:
 
     def _open_files_dialog(self):
         """Project -> Open / Load Files or Project: measurement files are added
-        to the open project (a new one when nothing is loaded); a .glp or
-        .gpkg opens that project."""
+        to the open project (a new one when nothing is loaded); a .gpkg (or
+        an old .glp) opens that project."""
         paths, _ = QFileDialog.getOpenFileNames(
             self.iface.mainWindow(), "Open / Load Files or Project",
             self._project_dir or self._last_parent_dir or "",
             f"Measurement files and projects ({self._MEASUREMENT_FILTER} {self._PROJECT_FILTER});;"
             f"Measurement files ({self._MEASUREMENT_FILTER});;"
-            "Geo Level project (*.glp *.gpkg);;Project GeoPackage (*.gpkg);;"
-            "Project file (*.glp);;All files (*)")
+            "Geo Level project (*.gpkg);;Old project file (*.glp);;All files (*)")
         if paths:
             self._open_paths(paths)
 
@@ -594,7 +606,7 @@ class GeoLevelPlugin:
             if len(projects) > 1 or files:
                 QMessageBox.information(
                     self.iface.mainWindow(), "Geo Level Gravi",
-                    "Open one project (.glp or .gpkg) at a time.\n"
+                    "Open one project (.gpkg) at a time.\n"
                     f"Opening {os.path.basename(projects[0])}; the other files were ignored.")
             self._open_project_file(projects[0])
             return
@@ -754,7 +766,7 @@ class GeoLevelPlugin:
             new_lines = [ln for ln in new_lines
                          if ln.start_point not in excluded and ln.end_point not in excluded]
             self._pending_excluded = set()
-        # Points excluded later in Point Settings (saved in .glp): keep the
+        # Points excluded later in Point Settings (saved in the GPKG): keep the
         # lines but mark them unused, exactly as the edit screen did.
         unuse = getattr(self, "_pending_unuse", set())
         if unuse:
@@ -805,10 +817,6 @@ class GeoLevelPlugin:
             # volatile memory/GeoJSON layers for the GPKG-backed ones.
             self._persist_to_gpkg()
         self._log_elapsed("Map layers + GeoPackage", _t_map)
-        if not self._glp_path and self._project_dir and self._project_name:
-            self._write_glp(os.path.join(self._project_dir, self._project_name + ".glp"))
-        else:
-            self._update_glp()             # files added to an open project
         self._show_dock()
         self.dock.load_lines(self._lines, self._val_results)
         self._log_elapsed("Load files (total)", _t_load)
@@ -831,7 +839,7 @@ class GeoLevelPlugin:
                                      "GeoLevelPlugin", level=Qgis.Warning)
             return
         _apply_line_renderer(layer)   # live renderer overrides any QML
-        QgsProject.instance().addMapLayer(layer)
+        self._add_exec_layer(layer)
         self._layer = layer
 
     def _load_line_layer(self, geojson_path: str, qml_path: str,
@@ -913,7 +921,7 @@ class GeoLevelPlugin:
             return
 
         _apply_line_renderer(layer)
-        QgsProject.instance().addMapLayer(layer)
+        self._add_exec_layer(layer)
         self._layer = layer
         self._prepare_layer_signals(layer)
 
@@ -931,7 +939,7 @@ class GeoLevelPlugin:
             return
 
         _apply_point_renderer(layer)
-        QgsProject.instance().addMapLayer(layer)
+        self._add_exec_layer(layer)
         # Labels must be applied after the layer is registered in the project
         # so the QGIS label engine can resolve the layer reference correctly.
         _apply_point_labels(layer)
@@ -1017,10 +1025,9 @@ class GeoLevelPlugin:
     # ------------------------------------------------------------------
 
     def _save_project(self):
-        """Project -> Save Project As: a .glp pointer (next to the project
-        GeoPackage) or the whole project as a .gpkg (Save As: the project
-        then continues in that GeoPackage)."""
-        if not self._lines:
+        """Project -> Save Project As: the whole project (planning +
+        execution) as a .gpkg; the project then continues in that file."""
+        if not self._lines and not self._plan_gpkg:
             QMessageBox.information(self.iface.mainWindow(), "Save Project",
                                     "No lines loaded to save.")
             return
@@ -1032,27 +1039,19 @@ class GeoLevelPlugin:
             base = self._last_output_dir or self._default_output_dir() or _PROJECTS_DIR
             folder = project_folder(base, self._project_name)
             self._set_project_dir(folder)
-        start = self._glp_path or os.path.join(folder, self._project_name + ".glp")
-        path, flt = QFileDialog.getSaveFileName(
+        start = (self._gpkg_path or self._plan_gpkg
+                 or os.path.join(folder, self._project_name + ".gpkg"))
+        path, _flt = QFileDialog.getSaveFileName(
             self.iface.mainWindow(), "Save Project As", start,
-            "Geo Level project file (*.glp);;Project GeoPackage (*.gpkg)")
+            "Project GeoPackage (*.gpkg)")
         if not path:
             return
-        ext = os.path.splitext(path)[1].lower()
-        if ext not in (".glp", ".gpkg"):
-            ext = ".gpkg" if "gpkg" in (flt or "") else ".glp"
-            path += ext
-        if ext == ".gpkg":
-            written = self._save_project_gpkg(path)
-            ok = bool(written)
-            msg = (f"Project saved as GeoPackage: {written}" if ok else
-                   "The GeoPackage could not be written (see the Log tab).")
-        else:
-            gpkg = self._write_glp(path, refresh=True)
-            ok = bool(gpkg)
-            msg = f"Project saved: {path}"
-            if not gpkg:
-                msg += "  (GeoPackage could not be written - reload will re-parse files)"
+        if os.path.splitext(path)[1].lower() != ".gpkg":
+            path += ".gpkg"
+        written = self._save_project_gpkg(path)
+        ok = bool(written)
+        msg = (f"Project saved: {written}" if ok else
+               "The GeoPackage could not be written (see the Log tab).")
         if self.dock:
             self.dock.log(msg, level="INFO" if ok else "WARNING")
         self.iface.messageBar().pushMessage("Geo Level Gravi", msg,
@@ -1062,10 +1061,17 @@ class GeoLevelPlugin:
     def _save_project_gpkg(self, path: str) -> str:
         """Write the complete project (map layers + lv_* tables) to *path*.
         Same file as the open project: tables refreshed in place.  Another
-        file: written there and the project continues in it (the open .glp,
-        if any, is re-pointed to it)."""
+        file: written there (planning layers copied along) and the project
+        continues in it."""
         same = bool(self._gpkg_path) and (os.path.normcase(os.path.abspath(path))
                                           == os.path.normcase(os.path.abspath(self._gpkg_path)))
+        if not self._lines and self._plan_gpkg:
+            # Planning-only project: a copy of its GeoPackage
+            if (os.path.normcase(os.path.abspath(path))
+                    == os.path.normcase(os.path.abspath(self._plan_gpkg))):
+                self._commit_plan_edits()
+                return self._plan_gpkg
+            return self._copy_plan_project(path)
         if same:
             return self._refresh_gpkg_tables()
         if os.path.exists(path):
@@ -1077,62 +1083,19 @@ class GeoLevelPlugin:
                 return ""
         return self._persist_to_gpkg(target=path)
 
-    def _write_glp(self, path: str, refresh: bool = False, quiet: bool = False) -> str:
-        """Write the .glp pointer file (class, output folder, relative GPKG
-        path, source files, Point Settings).  refresh=True first rewrites the
-        GeoPackage tables.  Returns the GPKG path ("" when there is none)."""
-        output_dir = self._project_dir or self._last_output_dir
-        if not output_dir or not os.path.isdir(output_dir):
-            output_dir = self._default_output_dir()
-        # Make sure the GeoPackage holds the current state (statuses,
-        # overrides, Point Settings choices) before the .glp points to it.
-        gpkg = self._refresh_gpkg_tables() if refresh else self._gpkg_path
-        gpkg_ref = ""
-        if gpkg:
-            try:
-                gpkg_ref = os.path.relpath(gpkg, os.path.dirname(os.path.abspath(path)))
-            except ValueError:            # different drive on Windows
-                gpkg_ref = os.path.abspath(gpkg)
-        data = {
-            "version": 2,
-            "class": self._last_class,
-            "method": self._project_method,
-            "output_dir": output_dir,
-            # GeoPackage with layers + line/setup tables: loading uses it
-            # directly, without re-parsing files or querying the DB.
-            "gpkg": gpkg_ref,
-            # Real measurement-file paths (fallback when the GPKG is missing)
-            "files": list(dict.fromkeys(self._line_src_path(ln) for ln in self._lines)),
-            # Point Settings choices keyed by original field point ID
-            "point_overrides": self._point_overrides,
-        }
-        try:
-            os.makedirs(os.path.dirname(os.path.abspath(path)), exist_ok=True)
-            with open(path, "w", encoding="utf-8") as f:
-                json.dump(data, f, indent=2, ensure_ascii=False)
-        except OSError:
-            QgsMessageLog.logMessage("Writing the .glp failed: " + traceback.format_exc(),
-                                     "GeoLevelPlugin", level=Qgis.Warning)
-            return gpkg
-        self._glp_path = os.path.abspath(path)
-        if not self._project_name:
-            self._set_project_name(os.path.splitext(os.path.basename(path))[0])
-        if self.dock and not quiet:
-            self.dock.log(f"Project file written: {self._glp_path}")
-        return gpkg
-
     def _load_project(self):
         path, _ = QFileDialog.getOpenFileName(
-            self.iface.mainWindow(), "Load Project (.glp / .gpkg)",
+            self.iface.mainWindow(), "Load Project (.gpkg)",
             self._project_dir or self._last_parent_dir or _PROJECTS_DIR,
-            "Geo Level project (*.glp *.gpkg);;Project GeoPackage (*.gpkg);;"
-            "Project file (*.glp)"
+            "Geo Level project (*.gpkg);;Old project file (*.glp)"
         )
         if path:
             self._open_project_file(path)
 
     def _open_project_file(self, path: str):
-        """Open a project from its .glp pointer or directly from its .gpkg."""
+        """Open a project from its .gpkg (planning + execution).  An old .glp
+        project file is still read: its GeoPackage (or its measurement files)
+        is opened and from then on the project lives in the .gpkg."""
         if self._lines:
             reply = QMessageBox.question(
                 self.iface.mainWindow(), "Open Project",
@@ -1145,23 +1108,50 @@ class GeoLevelPlugin:
         from geo_level_gpkg import is_network_path
         if is_network_path(path) or not os.path.isfile(path):
             return
-
-        # -- Direct GeoPackage open: the GPKG is the whole project --------
         if os.path.splitext(path)[1].lower() == ".gpkg":
-            real = os.path.realpath(path)
-            if is_network_path(real) or not self._load_project_from_gpkg(
-                    real, None, "", {}):
-                QMessageBox.warning(
-                    self.iface.mainWindow(), "Load Project",
-                    "This file is not a Geo Level project GeoPackage\n"
-                    "(the lv_lines / lv_setups / lv_meta tables are missing or empty).")
-                return
-            self._glp_path = ""
-            self._set_project_name(os.path.splitext(os.path.basename(real))[0])
-            self._set_project_dir(os.path.dirname(real))
-            self._last_parent_dir = os.path.dirname(os.path.dirname(real))
-            return
+            self._open_project_gpkg(os.path.realpath(path))
+        else:
+            self._open_legacy_glp(path)
 
+    def _open_project_gpkg(self, real: str) -> bool:
+        """The GPKG is the whole project: execution (lv_* + geo_* layers,
+        source file list) and planning layers.  A GPKG with planning layers
+        only (New Project, nothing measured yet) opens as a planning project."""
+        from geo_level_gpkg import is_network_path
+        if is_network_path(real):
+            return False
+        plan = self._safe_plan_path(real)
+        if plan and not self._gpkg_has_lines(real):
+            self._reset_project_state()
+            self._set_project_name(os.path.splitext(os.path.basename(real))[0])
+            self._last_output_dir = os.path.dirname(real)
+            self._last_parent_dir = os.path.dirname(os.path.dirname(real))
+            self._set_project_dir(os.path.dirname(real))
+            self._restore_plan(plan)
+            info = self._project_info
+            if info.get("leveling_class") or info.get("method"):
+                self._last_class = info.get("leveling_class") or self._last_class
+                self._project_method = info.get("method") or self._project_method
+                if self.dock:
+                    self.dock.set_project_settings(self._last_class, self._project_method)
+            return True
+        if not self._load_project_from_gpkg(real, None, "", {}):
+            QMessageBox.warning(
+                self.iface.mainWindow(), "Load Project",
+                "This file is not a Geo Level project GeoPackage\n"
+                "(the lv_lines / lv_setups / lv_meta tables are missing or empty).")
+            return False
+        self._set_project_name(os.path.splitext(os.path.basename(real))[0])
+        self._set_project_dir(os.path.dirname(real))
+        self._last_parent_dir = os.path.dirname(os.path.dirname(real))
+        self._restore_plan(plan)
+        return True
+
+    def _open_legacy_glp(self, path: str) -> None:
+        """Read an old .glp project file (no longer written).  Its GeoPackage
+        is opened when found, else its measurement files are re-parsed into
+        a new project GeoPackage.  The .glp itself is left untouched."""
+        from geo_level_gpkg import is_network_path
         try:
             with open(path, "r", encoding="utf-8") as f:
                 data = json.load(f)
@@ -1187,15 +1177,13 @@ class GeoLevelPlugin:
         overrides = data.get("point_overrides", {})
         overrides = dict(overrides) if isinstance(overrides, dict) else {}
 
-        # -- Fast path: everything is in the project GeoPackage ----------
+        # -- Its GeoPackage holds everything --------------------------------
         gpkg = self._resolve_gpkg_ref(data.get("gpkg"), glp_dir, output_dir)
         if gpkg and self._load_project_from_gpkg(gpkg, cls, output_dir, overrides):
-            # Loaded from the GeoPackage: this .glp is now the open project
-            # (needed so a later fallback GPKG name is written back to it).
-            self._glp_path = os.path.abspath(path)
-            self._set_project_name(os.path.splitext(os.path.basename(path))[0])
-            self._set_project_dir(glp_dir)
-            self._last_parent_dir = os.path.dirname(glp_dir)
+            self._set_project_name(os.path.splitext(os.path.basename(gpkg))[0])
+            self._set_project_dir(os.path.dirname(gpkg))
+            self._last_parent_dir = os.path.dirname(os.path.dirname(gpkg))
+            self._restore_plan(self._safe_plan_path(gpkg))
             return
         cls = cls or "H3"
         method = data.get("method")
@@ -1203,7 +1191,7 @@ class GeoLevelPlugin:
         if self.dock:
             self.dock.set_project_settings(cls, self._project_method)
 
-        # -- Legacy path: re-parse the measurement files ------------------
+        # -- Re-parse the measurement files -> new project GeoPackage -------
         # Resolve each file: absolute path, then the .glp folder and the
         # output folder (by basename, or by stem for old .glp files that
         # stored the extension-less line name).
@@ -1230,6 +1218,9 @@ class GeoLevelPlugin:
         if not output_dir or not os.path.isdir(output_dir):
             output_dir = os.path.dirname(resolved_files[0])
 
+        self._remove_plan_layers()
+        self._plan_gpkg = ""
+        self._project_info = {}
         self._last_class = cls
         self._last_output_dir = output_dir
         # Clear existing lines so deduplication does not silently block re-load
@@ -1250,17 +1241,11 @@ class GeoLevelPlugin:
         except Exception:
             pass
         self._remove_result_layers()
-        # Clear _glp_path before attempting load (no prior state to restore)
-        self._glp_path = ""
         self._set_project_name(os.path.splitext(os.path.basename(path))[0])
         self._set_project_dir(glp_dir)
-        try:
-            self._process_files(resolved_files, cls, output_dir)
-        except Exception:
-            # Load failed: _glp_path remains empty (safe state)
-            raise
-        # Load succeeded only after _process_files returns: now commit the .glp path
-        self._glp_path = os.path.abspath(path)
+        self._process_files(resolved_files, cls, output_dir)
+        if self._gpkg_path and self.dock:
+            self.dock.log(f"Old .glp project converted - it now lives in {self._gpkg_path}")
 
     # ------------------------------------------------------------------
     # GeoPackage persistence
@@ -1311,7 +1296,7 @@ class GeoLevelPlugin:
 
     @staticmethod
     def _resolve_gpkg_ref(ref, glp_dir: str, output_dir: str) -> str:
-        """Resolve the .glp 'gpkg' entry to a local .gpkg file, or "".
+        """Resolve an old .glp's 'gpkg' entry to a local .gpkg file, or "".
 
         Paths from the project file are untrusted: network (UNC) paths are
         refused before any filesystem access (NTLM credential leak), and only
@@ -1433,14 +1418,32 @@ class GeoLevelPlugin:
             output_dir, (self._project_name + ".gpkg") if self._project_name
             else gp.DEFAULT_GPKG_NAME)
         stem, ext = os.path.splitext(default)
+        plan_src = (self._plan_gpkg if self._plan_gpkg and os.path.isfile(self._plan_gpkg)
+                    else "")
         if target:
             candidates = [target]          # Save As: exactly that file
+        elif plan_src:
+            # One GeoPackage: execution tables are replaced inside the file
+            # holding the planning layers (never a *_N.gpkg without them)
+            candidates = [self._gpkg_path or plan_src]
         else:
             candidates = [self._gpkg_path or default]
             candidates += [f"{stem}_{n}{ext}" for n in range(1, 50)]
         meta = self._gpkg_meta()
-        previous = self._gpkg_path
         written = ""
+        plan_moved = False
+        if plan_src and target and (os.path.normcase(os.path.abspath(target))
+                                    != os.path.normcase(os.path.abspath(plan_src))):
+            # Save As with planning layers: start the new file as a copy so
+            # the plan travels with the project.
+            self._commit_plan_edits()
+            try:
+                gp.copy_gpkg(plan_src, target)
+                plan_moved = True
+            except Exception:
+                QgsMessageLog.logMessage("Copying the planning layers failed: "
+                                         + traceback.format_exc(),
+                                         "GeoLevelPlugin", level=Qgis.Warning)
         for cand in candidates:
             try:
                 written = gp.write_project_gpkg(cand, mem_lines, mem_pts,
@@ -1461,44 +1464,13 @@ class GeoLevelPlugin:
         self._gpkg_path = written
         if not self._add_gpkg_layers(written):
             self._add_result_layers(mem_lines, mem_pts)
+        if plan_moved:
+            self._remove_plan_layers()
+            self._plan_gpkg = written
+            self._load_plan_layers(written)
         QgsMessageLog.logMessage(f"Project GeoPackage written: {written}",
                                  "GeoLevelPlugin", level=Qgis.Info)
-        same = bool(previous) and (os.path.normcase(os.path.abspath(previous))
-                                   == os.path.normcase(os.path.abspath(written)))
-        if not same:
-            self._repoint_glp(written)
         return written
-
-    def _repoint_glp(self, gpkg: str) -> None:
-        """Keep the open .glp pointing at the GPKG actually holding the project
-        (a locked file makes _persist_to_gpkg fall back to *_N.gpkg)."""
-        glp = self._glp_path
-        if not glp or not os.path.isfile(glp):
-            return
-        try:
-            with open(glp, "r", encoding="utf-8") as f:
-                data = json.load(f)
-            if not isinstance(data, dict):
-                return
-            try:
-                ref = os.path.relpath(gpkg, os.path.dirname(glp))
-            except ValueError:            # different drive on Windows
-                ref = os.path.abspath(gpkg)
-            if data.get("gpkg") == ref:
-                return
-            data["gpkg"] = ref
-            data["version"] = max(2, data.get("version", 2)
-                                  if isinstance(data.get("version"), int) else 2)
-            with open(glp, "w", encoding="utf-8") as f:
-                json.dump(data, f, indent=2, ensure_ascii=False)
-            self.iface.messageBar().pushMessage(
-                "Geo Level Gravi",
-                f"Project file updated to use {os.path.basename(gpkg)}",
-                level=Qgis.Info, duration=5)
-        except (OSError, ValueError):
-            QgsMessageLog.logMessage("Updating .glp GeoPackage pointer failed: "
-                                     + traceback.format_exc(),
-                                     "GeoLevelPlugin", level=Qgis.Warning)
 
     def _autosave_gpkg(self) -> None:
         """GeoPackage-first autosave: rewrite lv_lines / lv_setups / lv_meta in
@@ -1517,20 +1489,9 @@ class GeoLevelPlugin:
             QgsMessageLog.logMessage("GeoPackage autosave failed: " + traceback.format_exc(),
                                      "GeoLevelPlugin", level=Qgis.Warning)
             return
-        self._update_glp()
-
-    def _update_glp(self) -> None:
-        """Keep the open .glp current (files list, class, method) - it is a
-        small JSON pointer, rewritten after every saved change."""
-        if self._glp_path and os.path.isfile(self._glp_path):
-            try:
-                self._write_glp(self._glp_path, refresh=False, quiet=True)
-            except Exception:
-                QgsMessageLog.logMessage("Updating the .glp failed: " + traceback.format_exc(),
-                                         "GeoLevelPlugin", level=Qgis.Warning)
 
     def _refresh_gpkg_tables(self) -> str:
-        """Bring the GeoPackage up to date before saving the .glp.
+        """Bring the GeoPackage up to date (Save / Export ZIP).
 
         When the map already reads from the project GPKG, only the line /
         setup / meta tables are rewritten in place (layer attribute edits are
@@ -1560,12 +1521,12 @@ class GeoLevelPlugin:
         if line_layer is not None and line_layer.isValid():
             line_layer.setName("Geodetic Results")
             _apply_line_renderer(line_layer)
-            proj.addMapLayer(line_layer)      # layerWasAdded -> selection sync
+            self._add_exec_layer(line_layer)  # layerWasAdded -> selection sync
             self._layer = line_layer
         if point_layer is not None and point_layer.isValid():
             point_layer.setName("Geodetic Points")
             _apply_point_renderer(point_layer)
-            proj.addMapLayer(point_layer)
+            self._add_exec_layer(point_layer)
             _apply_point_labels(point_layer)
         self.iface.mapCanvas().refresh()
 
@@ -1746,8 +1707,8 @@ class GeoLevelPlugin:
         """Restore a project from its GeoPackage: no file parsing, no DB query,
         no point-resolution dialog.  Returns False to fall back to the files.
 
-        cls / output_dir / overrides come from the .glp (None / "" / {} when
-        the .gpkg is opened directly); lv_meta fills in whatever is missing.
+        cls / output_dir / overrides come from an old .glp (None / "" / {}
+        when the .gpkg is opened); lv_meta fills in whatever is missing.
         Line statuses and validation results are restored exactly as saved.
         """
         try:
@@ -1774,7 +1735,6 @@ class GeoLevelPlugin:
             output_dir = os.path.dirname(gpkg)
 
         # Fresh session state (nothing from a previous project may leak in)
-        self._glp_path = ""
         self._pending_marker_pids = {}
         self._pending_excluded = set()
         self._pending_unuse = set()
@@ -1879,18 +1839,89 @@ class GeoLevelPlugin:
         return changed
 
     def _new_project(self):
-        """Clear all loaded data and start a fresh session."""
-        reply = QMessageBox.question(
+        """New Project dialog (name, folder, survey dates, CLASS, METHOD) ->
+        clean project folder with an empty planning GeoPackage whose point /
+        line layers are loaded in the "תכנון" group, ready for editing."""
+        if self._lines or self._plan_gpkg:
+            reply = QMessageBox.question(
+                self.iface.mainWindow(),
+                "New Project / פרויקט חדש",
+                "Are you sure you want to start a new project?\n"
+                "All unsaved data and loaded files will be cleared.",
+                QMessageBox.Yes | QMessageBox.No,
+                QMessageBox.No,
+            )
+            if reply != QMessageBox.Yes:
+                return
+
+        from geo_level_new_project_dialog import GeoLevelNewProjectDialog
+        try:
+            from geo_level_dockwidget import CLASS_DESCRIPTIONS
+        except Exception:
+            CLASS_DESCRIPTIONS = {}
+        cls = self.dock.get_selected_class() if self.dock else self._last_class
+        dlg = GeoLevelNewProjectDialog(
             self.iface.mainWindow(),
-            "New Project / פרויקט חדש",
-            "Are you sure you want to start a new project?\n"
-            "All unsaved data and loaded files will be cleared.",
-            QMessageBox.Yes | QMessageBox.No,
-            QMessageBox.No,
-        )
-        if reply != QMessageBox.Yes:
+            parent_dir=(self._last_parent_dir or os.path.dirname(self._project_dir or "")
+                        or os.path.expanduser("~")),
+            leveling_class=cls or DEFAULT_CLASS,
+            method=self._project_method or DEFAULT_METHOD,
+            class_descriptions=CLASS_DESCRIPTIONS)
+        if dlg.exec_() != QDialog.Accepted:
+            return
+        v = dlg.values()
+
+        self._reset_project_state()
+
+        import geo_level_plan as gpl
+        from core_logic.project_naming import project_folder
+        name = v["project_name"]
+        info = {
+            "project_name": name,
+            "title": v["title"],
+            "survey_start": v["survey_start"],
+            "survey_end": v["survey_end"],
+            "leveling_class": v["leveling_class"],
+            "method": v["method"],
+            "created_utc": datetime.now(timezone.utc).isoformat(timespec="seconds"),
+        }
+        try:
+            folder = project_folder(v["parent_dir"], name)
+            plan = gpl.create_plan_gpkg(
+                os.path.join(folder, gpl.plan_gpkg_name(name)), info)
+        except Exception as exc:
+            QgsMessageLog.logMessage("Creating the new project failed: "
+                                     + traceback.format_exc(),
+                                     "GeoLevelPlugin", level=Qgis.Critical)
+            QMessageBox.critical(self.iface.mainWindow(), "New Project / פרויקט חדש",
+                                 f"Could not create the project:\n{exc}")
             return
 
+        self._last_class = v["leveling_class"]
+        self._project_method = v["method"]
+        if self.dock:
+            self.dock.set_project_settings(self._last_class, self._project_method)
+        self._project_info = gpl.sanitize_project_info(info)
+        self._set_project_name(name)
+        self._last_output_dir = folder
+        self._last_parent_dir = os.path.dirname(folder)
+        self._set_project_dir(folder)
+        self._plan_gpkg = plan
+        self._load_plan_layers(plan, edit=True)
+        if self.dock:
+            self.dock.log(f"New project: {name}  survey {info['survey_start']} - "
+                          f"{info['survey_end']}  class {self._last_class}  "
+                          f"method {self._project_method}")
+            self.dock.log(f"Planning GeoPackage: {plan}")
+        self._show_dock()
+        self.iface.messageBar().pushMessage(
+            "Geo Level Gravi",
+            f"New project {name} created - draw the plan in the "
+            f"'{gpl.PLAN_GROUP}' layers.",
+            level=Qgis.Success, duration=6)
+
+    def _reset_project_state(self):
+        """Clear all loaded data, map layers (results + planning) and the dock."""
         # Reset backend state
         self._lines = []
         self._val_results = []
@@ -1908,7 +1939,6 @@ class GeoLevelPlugin:
         self._point_overrides = {}
         self._point_origin = {}
         self._gpkg_path = ""
-        self._glp_path = ""
         self._set_project_name("")
         self._set_project_dir("")
         self._pending_pid_remap = {}
@@ -1916,30 +1946,340 @@ class GeoLevelPlugin:
         self._file_approx = {}           # approximate heights listed in FA0 / FA1
         self._last_adjustment = {}
 
-        # Remove the QGIS map layers (lines + points)
+        # Remove the QGIS map layers (lines + points, planning layers)
         self._remove_result_layers()
+        self._remove_plan_layers()
+        self._plan_gpkg = ""
+        self._project_info = {}
 
         # Wipe the dock UI
         if self.dock:
             self.dock.clear_all()
 
-        self.iface.messageBar().pushMessage(
-            "Geo Level Gravi", "New project started.",
-            level=Qgis.Success, duration=4
-        )
+    # ------------------------------------------------------------------
+    # Planning layers (תכנון) and layer-tree groups
+    # ------------------------------------------------------------------
+
+    @staticmethod
+    def _plan_group_name() -> str:
+        import geo_level_plan as gpl
+        return gpl.PLAN_GROUP
+
+    @staticmethod
+    def _exec_group_name() -> str:
+        import geo_level_plan as gpl
+        return gpl.EXEC_GROUP
+
+    @staticmethod
+    def _layer_group(name: str):
+        """Top-level layer-tree group *name*, created when missing: the
+        execution group at the top, the planning group right below it."""
+        import geo_level_plan as gpl
+        root = QgsProject.instance().layerTreeRoot()
+        grp = root.findGroup(name)
+        if grp is None:
+            idx = 0
+            if name == gpl.PLAN_GROUP:
+                # planning always directly under the execution group
+                ex = root.findGroup(gpl.EXEC_GROUP)
+                if ex is not None:
+                    idx = root.children().index(ex) + 1
+            grp = root.insertGroup(idx, name)
+        return grp
+
+    @staticmethod
+    def _drop_empty_group(name: str) -> None:
+        root = QgsProject.instance().layerTreeRoot()
+        grp = root.findGroup(name)
+        if grp is not None and not grp.findLayers():
+            root.removeChildNode(grp)
+
+    def _add_exec_layer(self, layer) -> None:
+        """Execution (measurement / adjustment) layer -> "ביצוע" group."""
+        QgsProject.instance().addMapLayer(layer, False)   # layerWasAdded still fires
+        self._layer_group(self._exec_group_name()).addLayer(layer)
+
+    def _plan_layers(self) -> list:
+        """Planning layers on the map (read from the current plan GPKG, or
+        carrying the planning layer names)."""
+        import geo_level_plan as gpl
+        target = (os.path.normcase(os.path.abspath(self._plan_gpkg))
+                  if self._plan_gpkg else None)
+        plan_tables = (gpl.PLAN_POINTS_LAYER, gpl.PLAN_LINES_LAYER)
+        out = []
+        for lyr in QgsProject.instance().mapLayers().values():
+            parts = lyr.source().split("|")
+            table = next((p.split("=", 1)[1] for p in parts[1:]
+                          if p.startswith("layername=")), "")
+            same = (target is not None and parts[0] and table in plan_tables
+                    and os.path.normcase(os.path.abspath(parts[0])) == target)
+            if same or lyr.name() in (gpl.PLAN_POINTS_NAME, gpl.PLAN_LINES_NAME):
+                out.append(lyr)
+        return out
+
+    def _commit_plan_edits(self) -> None:
+        """Save pending planning edits (layers stay open / in edit mode)."""
+        for lyr in self._plan_layers():
+            try:
+                if lyr.isEditable() and lyr.isModified():
+                    if not lyr.commitChanges(False):        # keep editing
+                        QgsMessageLog.logMessage(
+                            f"Saving planning edits of '{lyr.name()}' failed: "
+                            + "; ".join(lyr.commitErrors()),
+                            "GeoLevelPlugin", level=Qgis.Warning)
+            except Exception:
+                pass
+
+    def _remove_plan_layers(self) -> None:
+        """Save pending planning edits, then remove the planning layers."""
+        proj = QgsProject.instance()
+        for lyr in self._plan_layers():
+            try:
+                if lyr.isEditable():
+                    if lyr.isModified() and not lyr.commitChanges():
+                        QgsMessageLog.logMessage(
+                            f"Saving planning edits of '{lyr.name()}' failed: "
+                            + "; ".join(lyr.commitErrors()),
+                            "GeoLevelPlugin", level=Qgis.Warning)
+                        lyr.rollBack()
+                    elif lyr.isEditable():
+                        lyr.rollBack()
+            except Exception:
+                pass
+            proj.removeMapLayer(lyr.id())
+        self._drop_empty_group(self._plan_group_name())
+
+    @staticmethod
+    def _style_plan_layer(layer, cls: str = "", method: str = "") -> None:
+        """Hebrew aliases, value lists (Fixed State / CLASS / METHOD), the
+        project class + method as defaults for new lines, and a planning
+        symbology (orange, dashed lines) that differs from the results."""
+        import geo_level_plan as gpl
+        from qgis.core import (QgsEditorWidgetSetup, QgsDefaultValue, QgsWkbTypes,
+                               QgsMarkerSymbol, QgsLineSymbol, QgsSingleSymbolRenderer)
+        fields = layer.fields()
+        for name, alias in gpl.FIELD_ALIASES.items():
+            i = fields.indexOf(name)
+            if i >= 0:
+                layer.setFieldAlias(i, alias)
+
+        def _value_map(fname, pairs, default=None):
+            i = fields.indexOf(fname)
+            if i < 0:
+                return
+            layer.setEditorWidgetSetup(i, QgsEditorWidgetSetup(
+                "ValueMap", {"map": [{label: value} for label, value in pairs]}))
+            if default not in (None, ""):
+                layer.setDefaultValueDefinition(i, QgsDefaultValue(default))
+
+        _value_map("fixed_state",
+                   [(lbl, val) for val, lbl in gpl.FIXED_STATE_LABELS.items()],
+                   str(gpl.FIXED_UNKNOWN))
+        _value_map("leveling_class", [(c, c) for c in gpl.CLASSES],
+                   f"'{cls}'" if cls in gpl.CLASSES else None)
+        _value_map("method", [(m, m) for m in gpl.METHODS],
+                   f"'{method}'" if method in gpl.METHODS else None)
+        try:
+            if layer.geometryType() == QgsWkbTypes.PointGeometry:
+                sym = QgsMarkerSymbol.createSimple({
+                    "name": "triangle", "color": "255,183,77,160",
+                    "outline_color": "230,81,0", "outline_width": "0.4", "size": "3.4"})
+            else:
+                sym = QgsLineSymbol.createSimple({
+                    "color": "230,81,0", "width": "0.6", "line_style": "dash"})
+            layer.setRenderer(QgsSingleSymbolRenderer(sym))
+        except Exception:
+            pass
+
+    @staticmethod
+    def _label_plan_points(layer) -> None:
+        if layer.fields().indexOf("point_name") < 0:
+            return
+        try:
+            from qgis.core import (QgsPalLayerSettings, QgsVectorLayerSimpleLabeling,
+                                   QgsTextFormat)
+            pal = QgsPalLayerSettings()
+            pal.fieldName = "point_name"
+            pal.enabled = True
+            fmt = QgsTextFormat()
+            fmt.setColor(QColor("#E65100"))
+            fmt.setSize(9)
+            pal.setFormat(fmt)
+            layer.setLabeling(QgsVectorLayerSimpleLabeling(pal))
+            layer.setLabelsEnabled(True)
+        except Exception:
+            pass
+
+    def _load_plan_layers(self, path: str, edit: bool = False) -> bool:
+        """Add plan_points / plan_lines of *path* to the "תכנון" group
+        (replacing planning layers already on the map)."""
+        import geo_level_plan as gpl
+        from geo_level_gpkg import gpkg_layer
+        self._remove_plan_layers()
+        pts = gpkg_layer(path, gpl.PLAN_POINTS_LAYER, gpl.PLAN_POINTS_NAME)
+        lns = gpkg_layer(path, gpl.PLAN_LINES_LAYER, gpl.PLAN_LINES_NAME)
+        if pts is None and lns is None:
+            return False
+        cls = self._last_class or self._project_info.get("leveling_class", "")
+        method = self._project_method or self._project_info.get("method", "")
+        group = self._layer_group(self._plan_group_name())
+        proj = QgsProject.instance()
+        for lyr in (pts, lns):            # points listed above lines
+            if lyr is None:
+                continue
+            self._style_plan_layer(lyr, cls, method)
+            proj.addMapLayer(lyr, False)
+            group.addLayer(lyr)
+        if pts is not None:
+            self._label_plan_points(pts)
+        if edit:
+            for lyr in (pts, lns):
+                if lyr is not None:
+                    lyr.startEditing()
+            if pts is not None:
+                self.iface.setActiveLayer(pts)
+        self.iface.mapCanvas().refresh()
+        return True
+
+    def _restore_plan(self, plan: str, info: dict = None) -> None:
+        """After a project is opened: show its planning layers (or clear the
+        previous project's ones) and take its New Project details."""
+        import geo_level_plan as gpl
+        self._remove_plan_layers()
+        self._plan_gpkg = ""
+        # Details: the plan GeoPackage's project_info table first, the
+        # project file's copy when the plan has none
+        details = gpl.read_project_info(plan) if plan else {}
+        if not any(details.values()):
+            details = gpl.sanitize_project_info(info or {})
+        self._project_info = details if any(details.values()) else {}
+        if not plan:
+            return
+        if self._load_plan_layers(plan):
+            self._plan_gpkg = plan
+            if self.dock:
+                self.dock.log(f"Planning GeoPackage: {plan}")
+        elif self.dock:
+            self.dock.log(f"Planning GeoPackage could not be opened: {plan}",
+                          level="WARNING")
+
+    @staticmethod
+    def _safe_plan_path(p: str) -> str:
+        """Local, existing GeoPackage holding both plan layers -> its real
+        path; anything else (network path, missing, wrong content) -> ''."""
+        import geo_level_plan as gpl
+        from geo_level_gpkg import is_network_path
+        if not isinstance(p, str) or not p or is_network_path(p):
+            return ""
+        real = os.path.realpath(p)
+        if is_network_path(real) or not gpl.is_valid_plan_gpkg(real):
+            return ""
+        return real
+
+    @staticmethod
+    def _gpkg_has_lines(path: str) -> bool:
+        """True when the GeoPackage already holds measured lines (lv_lines)."""
+        try:
+            import geo_level_gpkg as gp
+            return bool(gp.has_project_tables(path))
+        except Exception:
+            return False
+
+    def _sibling_plan(self, folder: str, project_name: str) -> str:
+        """<folder>/<project name>.gpkg when it holds the planning layers."""
+        import geo_level_plan as gpl
+        if not folder or not project_name:
+            return ""
+        return self._safe_plan_path(os.path.join(folder, gpl.plan_gpkg_name(project_name)))
+
+    def _show_plan_table(self, which: str = "points") -> None:
+        """Tabular window of the planning points (name, code, height, class,
+        Fixed State) or lines - QGIS attribute table, editable in place."""
+        import geo_level_plan as gpl
+        name = gpl.PLAN_POINTS_NAME if which == "points" else gpl.PLAN_LINES_NAME
+        layer = next((l for l in self._plan_layers() if l.name() == name), None)
+        if layer is None:
+            QMessageBox.information(
+                self.iface.mainWindow(), "Geo Level Gravi",
+                "No planning layers are open.\n"
+                "Create a project with Project → New Project, or attach a planning "
+                "GeoPackage.\n\nאין שכבות תכנון פתוחות.")
+            return
+        self.iface.showAttributeTable(layer)
+
+    def _add_plan_layers_to_project(self) -> None:
+        """Add the (empty) planning layers to the open project's GeoPackage -
+        for projects that were started from measurement files."""
+        import geo_level_plan as gpl
+        if self._plan_gpkg:
+            QMessageBox.information(self.iface.mainWindow(), "Geo Level Gravi",
+                                    "This project already has planning layers.")
+            return
+        gpkg = self._gpkg_path
+        if not gpkg or not os.path.isfile(gpkg):
+            QMessageBox.information(
+                self.iface.mainWindow(), "Geo Level Gravi",
+                "Open a project (or create one with Project → New Project) first.")
+            return
+        info = {"project_name": self._project_name,
+                "leveling_class": self._last_class, "method": self._project_method,
+                "created_utc": datetime.now(timezone.utc).isoformat(timespec="seconds")}
+        try:
+            gpl.add_plan_tables(gpkg, info)
+        except Exception as exc:
+            QgsMessageLog.logMessage("Adding planning layers failed: "
+                                     + traceback.format_exc(),
+                                     "GeoLevelPlugin", level=Qgis.Warning)
+            QMessageBox.warning(self.iface.mainWindow(), "Geo Level Gravi",
+                                f"Could not add the planning layers:\n{exc}")
+            return
+        self._restore_plan(self._safe_plan_path(gpkg))
+        for lyr in self._plan_layers():
+            lyr.startEditing()
+
+    def _copy_plan_project(self, path: str) -> str:
+        """Save As of a planning-only project: copy its GeoPackage and
+        continue in the copy."""
+        import geo_level_gpkg as gp
+        self._commit_plan_edits()
+        try:
+            gp.copy_gpkg(self._plan_gpkg, path)
+        except Exception as exc:
+            QMessageBox.warning(self.iface.mainWindow(), "Save Project",
+                                f"Cannot write {path}:\n{exc}")
+            return ""
+        self._set_project_name(os.path.splitext(os.path.basename(path))[0])
+        self._last_output_dir = os.path.dirname(path)
+        self._set_project_dir(os.path.dirname(path))
+        self._restore_plan(self._safe_plan_path(path))
+        return self._plan_gpkg
 
     def _show_project_properties(self):
         points = set()
         for ln in self._lines:
             points.add(ln.start_point)
             points.add(ln.end_point)
+        info = self._project_info or {}
+        files = list(dict.fromkeys(self._line_src_path(ln) for ln in self._lines))
+        shown = "\n".join("  " + f for f in files[:15])
+        if len(files) > 15:
+            shown += f"\n  … +{len(files) - 15} more"
         msg = (
             f"Project Properties\n{'─'*40}\n"
+            f"Project        : {self._project_name or '—'}\n"
+            f"Folder         : {self._project_dir or '—'}\n"
+            f"Survey period  : {info.get('survey_start') or '—'}  →  "
+            f"{info.get('survey_end') or '—'}\n"
+            f"Active class   : {self.dock.get_selected_class() if self.dock else self._last_class}\n"
+            f"Method         : {self._project_method}\n"
+            f"GeoPackage     : {self._gpkg_path or self._plan_gpkg or '—'}\n"
+            f"  planning     : {'yes' if self._plan_gpkg else 'no'}   "
+            f"execution: {'yes' if self._gpkg_path else 'not yet'}\n"
             f"Lines loaded   : {len(self._lines)}\n"
             f"Unique points  : {len(points)}\n"
-            f"Active class   : {self.dock.get_selected_class() if self.dock else self._last_class}\n"
             f"QGIS layer     : {'Yes' if self._layer and self._layer.isValid() else 'None'}\n"
             f"Output dir     : {self._last_output_dir or '—'}\n"
+            f"Source files ({len(files)}):\n{shown or '  —'}\n"
         )
         QMessageBox.information(self.iface.mainWindow(), "Project Properties", msg)
 
@@ -2757,6 +3097,7 @@ class GeoLevelPlugin:
             for lyr in proj.mapLayersByName(name):
                 proj.removeMapLayer(lyr.id())
         self._layer = None
+        self._drop_empty_group(self._exec_group_name())
 
     def _rebuild_map_layers(self) -> None:
         """Rebuild line + point layers from in-memory self._lines.
@@ -2933,8 +3274,7 @@ class GeoLevelPlugin:
         try:
             from geo_level_enhanced_lsa_dialog import GeoLevelEnhancedLSADialog
             cls = self.dock.get_selected_class() if self.dock else self._last_class
-            name = (os.path.splitext(os.path.basename(self._glp_path))[0]
-                    if self._glp_path else (self._project_name or "geo_level"))
+            name = self._project_name or "geo_level"
             dlg = GeoLevelEnhancedLSADialog(
                 self._lines, self.iface.mainWindow(),
                 val_results=self._val_results,
@@ -2982,46 +3322,72 @@ class GeoLevelPlugin:
             QMessageBox.critical(self.iface.mainWindow(), "Merge -- Error", str(exc))
 
     def _create_joint_project(self):
+        """Join projects: the measurement files of the chosen project
+        GeoPackages (or old .glp files) are loaded into the open project -
+        a new one when nothing is open - and saved in its GeoPackage."""
         paths, _ = QFileDialog.getOpenFileNames(
-            self.iface.mainWindow(), "Select Project Files to Join",
-            _PROJECTS_DIR, "Geo Level Project (*.glp)"
+            self.iface.mainWindow(), "Select Projects to Join",
+            self._last_parent_dir or _PROJECTS_DIR,
+            "Geo Level project (*.gpkg);;Old project file (*.glp)"
         )
         if len(paths) < 2:
             QMessageBox.information(self.iface.mainWindow(), "Create Joint Project",
-                                    "Please select at least two .glp project files.")
+                                    "Please select at least two project files.")
             return
-        combined_files, combined_class, combined_output = [], "H3", self._last_output_dir
+        from geo_level_gpkg import is_network_path
+        combined, combined_class, missing = [], None, []
         for p in paths:
-            try:
-                with open(p, "r", encoding="utf-8") as f:
-                    data = json.load(f)
-                combined_files.extend(data.get("files", []))
-                combined_class = data.get("class", combined_class)
-                combined_output = data.get("output_dir", combined_output) or combined_output
-            except Exception:
-                pass
-        seen, unique_files = set(), []
-        for fp in combined_files:
-            if fp not in seen:
-                seen.add(fp)
-                unique_files.append(fp)
-        save_path, _ = QFileDialog.getSaveFileName(
-            self.iface.mainWindow(), "Save Joint Project",
-            _PROJECTS_DIR, "Geo Level Project (*.glp)"
-        )
-        if not save_path:
+            if is_network_path(p) or not os.path.isfile(p):
+                continue
+            files, cls = self._project_source_files(p)
+            combined_class = combined_class or cls
+            for fp in files:
+                hit = self._resolve_measurement_file(fp, [os.path.dirname(p)])
+                if hit:
+                    combined.append(hit)
+                else:
+                    missing.append(fp)
+        unique_files = list(dict.fromkeys(combined))
+        if missing:
+            QMessageBox.warning(self.iface.mainWindow(), "Create Joint Project",
+                                "These measurement files were not found and are skipped:\n"
+                                + "\n".join(missing[:30]))
+        if not unique_files:
             return
-        os.makedirs(_PROJECTS_DIR, exist_ok=True)
-        with open(save_path, "w", encoding="utf-8") as f:
-            json.dump({"class": combined_class, "output_dir": combined_output,
-                       "files": unique_files}, f, indent=2)
+        self._process_files(unique_files, combined_class or self._last_class or "H3",
+                            self._last_output_dir)
         self.iface.messageBar().pushMessage(
             "Joint Project",
-            "Saved " + str(len(unique_files)) + " files to " + save_path,
+            f"Loaded {len(unique_files)} files into {self._gpkg_path or self._project_name}",
             level=Qgis.Success, duration=5)
 
+    @staticmethod
+    def _project_source_files(path: str):
+        """(measurement files, class) of a project .gpkg or an old .glp."""
+        valid = ("H1", "H2", "H3", "H4", "H5", "H6")
+        if os.path.splitext(path)[1].lower() == ".gpkg":
+            try:
+                import geo_level_gpkg as gp
+                _lines, _setups, meta = gp.read_project_tables(path)
+                meta = gp.sanitize_meta(meta)
+            except Exception:
+                return [], None
+            files = [f for f in meta.get("dat_files", []) if isinstance(f, str)]
+            cls = meta.get("leveling_class")
+            return files, (cls if cls in valid else None)
+        try:
+            with open(path, "r", encoding="utf-8") as f:
+                data = json.load(f)
+        except (OSError, ValueError):
+            return [], None
+        if not isinstance(data, dict):
+            return [], None
+        files = [f for f in data.get("files", []) if isinstance(f, str)]
+        cls = data.get("class")
+        return files, (cls if cls in valid else None)
+
     def _export_project_zip(self):
-        """Zip the whole project folder (.glp, .gpkg, exports, .log)."""
+        """Zip the whole project folder (.gpkg, exports, .log)."""
         folder = self._project_dir
         if not folder or not os.path.isdir(folder):
             QMessageBox.information(self.iface.mainWindow(), "Export Project as ZIP",

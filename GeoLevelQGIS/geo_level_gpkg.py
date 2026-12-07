@@ -11,6 +11,12 @@ re-parsing the measurement files or querying the benchmark DB:
     lv_setups   attribute table   one row per StationSetup
     lv_meta     attribute table   key/value project metadata (JSON values)
 
+A project created with New Project also keeps its planning layers in the
+same file (plan_points / plan_lines / project_info, see geo_level_plan.py).
+Saving never touches them: when the file holds tables that are not ours,
+each execution layer / table is replaced on its own inside the existing file
+(write_project_gpkg -> _write_in_place) instead of rewriting the file.
+
 The two spatial layers are written with QgsVectorFileWriter (GPKG driver).
 The attribute tables are written/read with sqlite3, which keeps the line and
 setup serialisation testable outside QGIS (see test_gpkg_roundtrip.py).
@@ -676,8 +682,81 @@ def write_vector_layer(layer, path, layer_name, overwrite_file):
         raise IOError(f"GeoPackage write failed for '{layer_name}': {msg}")
 
 
+EXECUTION_TABLES = (LINES_LAYER, POINTS_LAYER, "lv_lines", "lv_setups", "lv_meta")
+
+
+def foreign_tables(path):
+    """Tables of the GeoPackage at *path* that the execution save does not
+    own (e.g. the planning layers) - [] for a missing / unreadable file."""
+    if not path or not os.path.isfile(path):
+        return []
+    try:
+        conn = sqlite3.connect(f"file:{path}?mode=ro", uri=True, timeout=10)
+        try:
+            rows = conn.execute("SELECT table_name FROM gpkg_contents").fetchall()
+        finally:
+            conn.close()
+    except sqlite3.Error:
+        return []
+    return sorted(str(r[0]) for r in rows if str(r[0]) not in EXECUTION_TABLES)
+
+
+def copy_gpkg(src, dst):
+    """Consistent copy of a GeoPackage (WAL content included) via the
+    sqlite backup API.  *dst* must not be open by anyone."""
+    for p in (dst, dst + "-wal", dst + "-shm"):
+        if os.path.exists(p):
+            os.remove(p)
+    s = sqlite3.connect(f"file:{src}?mode=ro", uri=True, timeout=10)
+    try:
+        d = sqlite3.connect(dst, timeout=10)
+        try:
+            s.backup(d)
+            d.execute("PRAGMA journal_mode=DELETE")
+        finally:
+            d.close()
+    finally:
+        s.close()
+    return dst
+
+
+def _drop_vector_layer(path, layer_name):
+    """Delete one layer of a GeoPackage through GDAL (spatial index and
+    gpkg_* bookkeeping included).  No-op when the layer is absent."""
+    from osgeo import ogr
+    ds = ogr.Open(path, 1)
+    if ds is None:
+        raise IOError(f"Cannot open {path} for update")
+    try:
+        for i in range(ds.GetLayerCount()):
+            if ds.GetLayerByIndex(i).GetName() == layer_name:
+                ds.DeleteLayer(i)
+                break
+    finally:
+        ds = None
+
+
+def _write_in_place(path, lines_layer, points_layer, lines, meta, val_results=None):
+    """Replace only the execution layers / tables inside an existing
+    GeoPackage; every other table (planning layers ...) stays untouched."""
+    if lines_layer is not None:
+        write_vector_layer(lines_layer, path, LINES_LAYER, overwrite_file=False)
+    else:
+        _drop_vector_layer(path, LINES_LAYER)
+    if points_layer is not None:
+        write_vector_layer(points_layer, path, POINTS_LAYER, overwrite_file=False)
+    else:
+        _drop_vector_layer(path, POINTS_LAYER)
+    write_attribute_tables(path, lines, meta, val_results)
+    return path
+
+
 def write_project_gpkg(path, lines_layer, points_layer, lines, meta, val_results=None):
-    """Write the full project GeoPackage at *path* (overwrites the file).
+    """Write the full project GeoPackage at *path*.
+
+    When *path* already holds other tables (the planning layers of a New
+    Project), only the execution layers / tables are replaced inside it -
+    see _write_in_place.  Otherwise the file is rewritten as below.
 
     The GeoPackage is built in the local temp folder (SQLite does many small
     page writes - very slow on network / synced folders), copied next to the
@@ -699,6 +778,9 @@ def write_project_gpkg(path, lines_layer, points_layer, lines, meta, val_results
                     os.remove(p)
                 except OSError:
                     pass
+
+    if foreign_tables(path):
+        return _write_in_place(path, lines_layer, points_layer, lines, meta, val_results)
 
     _cleanup()
     try:

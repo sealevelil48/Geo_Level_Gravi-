@@ -19,6 +19,9 @@ _INVALID = re.compile(r'[<>:"/\\|?*\x00-\x1f]')
 _RESERVED = {"CON", "PRN", "AUX", "NUL",
              *(f"COM{i}" for i in range(1, 10)), *(f"LPT{i}" for i in range(1, 10))}
 MAX_DESCRIPTION = 80
+# Name typed in the New Project dialog: at most 20 characters (the folder
+# name is "<name>_DD_MM_YYYY_H_MM")
+MAX_USER_NAME = 20
 DEFAULT_DESCRIPTION = "GeoLevel"
 
 
@@ -42,9 +45,11 @@ def timestamp_suffix(when=None) -> str:
     return f"{d:%d}_{d:%m}_{d:%Y}_{d.hour}_{d.minute:02d}"
 
 
-def make_project_name(description: str, when=None) -> str:
-    """``<sanitized description>_DD_MM_YYYY_H_MM``."""
-    desc = sanitize_name(description) or DEFAULT_DESCRIPTION
+def make_project_name(description: str, when=None,
+                      max_len: int = MAX_DESCRIPTION) -> str:
+    """``<sanitized description>_DD_MM_YYYY_H_MM`` (description cut to
+    *max_len* characters)."""
+    desc = sanitize_name(description, max_len) or DEFAULT_DESCRIPTION
     return f"{desc}_{timestamp_suffix(when)}"
 
 
