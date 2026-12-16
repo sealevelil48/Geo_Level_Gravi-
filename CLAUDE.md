@@ -23,6 +23,8 @@ python tests/test_gpkg_roundtrip.py
 python tests/test_vuln.py
 python tests/test_log_and_drop.py      # Log tab capture/export + drag-and-drop collection
 python tests/test_plan_gpkg.py         # planning GeoPackage + 20-char project name
+# PyQGIS smoke tests (QGIS Python, offscreen): QT_QPA_PLATFORM=offscreen python tests/qgis_smoke_round3.py <file.FA0>
+#   tests/qgis_smoke_one_gpkg.py <full.FA0> <partA.FA0> <partB.FA0>
 
 # Deploy to QGIS (Windows): mirror-copies GeoLevelQGIS/ into the default profile
 deploy.bat
@@ -78,8 +80,10 @@ State: `_lines: List[LevelingLine]`, `_val_results`, `_layer: QgsVectorLayer`, `
 | `initGui()` | Builds 4-submenu top-level `&Geo Leveling` menu + toolbar icon + dock |
 | `_process_files(file_paths, class, output_dir)` | Shared pipeline: parse → validate → export → load layer → populate dock |
 | `_prepare_layer_signals(layer)` | Connects `selectionChanged` on "Geodetic Results" layers |
-| `_sync_dock_to_map(layer)` | Map feature selection → dock list highlight via `feat["filename"]` |
-| `_zoom_to_line_feature(idx)` | Filters line geometries, scales bbox 1.2×, sets canvas extent |
+| `_sync_dock_to_map(layer)` | Map feature selection → `_line_index_of_feature` (filename + endpoints) → `dock.select_row(idx)` + centre; guarded by `_syncing_selection` |
+| `_zoom_to_line_feature(idx, select)` | Finds the line's OWN feature (`_feature_of_line`, never by position — layer order ≠ list order), selects it, centres the canvas (CRS-transformed bbox ×1.2) |
+| `_set_map_pick(on)` | "Select on Map" (`geo_level_map_tools.PanPickTool`: pan tool + plain click → nearest line); auto-on after a load when Pan is active (`_auto_map_pick`) |
+| `_purge_stale_plugin_layers()` | Removes Geo Level layers/groups not belonging to the open project — on QGIS `readProject` (a .qgz saved with old layers), at plugin start, on reset and before a fresh file load |
 | `_run_lsa()` | Launch Enhanced LSA dialog (`GeoLevelEnhancedLSADialog`) with support for Parametric and Conditional adjustment methods → `_apply_lsa_to_layer` |
 | `_apply_lsa_to_layer(result)` | Adds `adj_height` QgsField to point features, populates from `result.adjusted_heights` |
 | `_save_project()` / `_load_project()` | Save As / open the project `.gpkg` (old `.glp` files are only read: `_open_legacy_glp`) |
@@ -91,10 +95,11 @@ Menu structure:
 ├── Project / פרויקט
 │   ├── New Project…                                   (_new_project → dialog, folder, <name>.gpkg with planning layers)
 │   ├── Planning Points / Lines Table                  (_show_plan_table → QGIS attribute table)
-│   ├── Attach Planning GeoPackage…                    (_attach_plan_dialog)
+│   ├── Add Planning Layers                            (_add_plan_layers_to_project)
 │   ├── Open / Load Files or Project (.gpkg)…          (_open_files_dialog → _open_paths)
 │   ├── Save Project As (.gpkg)…                      (_save_project → _save_project_gpkg)
 │   ├── Load Project (.gpkg)…                         (_load_project → _open_project_file)
+│   ├── Recent Projects ▸ (last 5 .gpkg, QSettings GeoLevelGravi/recent_projects; _remember_project)
 │   └── Project Properties…
 ├── Analysis / ניתוח
 │   ├── Validate All Lines
@@ -121,7 +126,7 @@ Menu structure:
 
 ### `GeoLevelDockWidget` (`geo_level_dockwidget.py`)
 
-Left panel: `_DropListWidget` "Leveling Lines" (colour-coded green/red; accepts files/folders dropped from Explorer → `collect_measurement_files` → `files_added(files, class, "")`, same pipeline as `+ Add Files`, which also emits `""` as output dir), Toggle Dir / Toggle Use, and the **Precision Class** group: ONE `class_combo` (default `DEFAULT_CLASS` H3) and ONE `method_combo` (default `DEFAULT_METHOD` BFFB) for the whole project → `project_class_changed` / `project_method_changed`; the plugin applies them to every line (`leveling_class` cleared, `method` set via `_apply_project_method`, which warns when a raw file's detected method differs). `set_project_settings(cls, method)` shows values without emitting.
+Left panel: point-name search box `line_filter` (prefix match on start/end/setup point names, separators ignored, also file name; hides rows so row == line index; `line_matches`), `_DropListWidget` "Leveling Lines" (colour-coded green/red; accepts files/folders dropped from Explorer → `collect_measurement_files` → `files_added(files, class, "")`, same pipeline as `+ Add Files`, which also emits `""` as output dir), Toggle Dir / Toggle Use, the checkable **Select on Map** button (`map_pick_toggled`), and the **Precision Class** group: ONE `class_combo` (default `DEFAULT_CLASS` H3) and ONE `method_combo` (default `DEFAULT_METHOD` BFFB) for the whole project → `project_class_changed` / `project_method_changed`; the plugin applies them to every line (`leveling_class` cleared, `method` set via `_apply_project_method`, which warns when a raw file's detected method differs). `set_project_settings(cls, method)` shows values without emitting.
 
 Right panel: `QTabWidget` with 4 tabs:
 - **Line Details** — 6-col `QTableWidget`: #, From, To, Backsight (m), Foresight (m), Distance (m)
@@ -244,7 +249,9 @@ Reset to Defaults: calls `mgr.reset_to_defaults()` + `importlib.reload(israel_su
 - `.glp` (old JSON pointer `{version, class, output_dir, gpkg, files[], point_overrides}`) is **no longer written**. `_open_legacy_glp` still reads one: its GPKG is opened, else `files[]` are re-parsed into a new `<name>.gpkg`; the `.glp` is left untouched. Create Joint Project reads `.gpkg` projects (`lv_meta.dat_files`) or old `.glp` files and loads their files into the open project.
 - Live registry patching: `GeoLevelSettingsDialog` patches `CLASS_REGISTRY_BY_NAME` objects in-memory so validators immediately use new k values without QGIS restart.
 - Validation re-run after settings change: plugin re-runs `BatchValidator` and calls `dock.load_lines` to refresh dock list colours.
-- `select_line_by_filename` blocks signals during programmatic selection to avoid re-triggering zoom.
+- `select_line_by_filename` / `select_row` block signals during programmatic selection to avoid re-triggering zoom.
+- **Point-name translation** (`core_logic/engine/point_normalizer.py`): field `1111B` searches `1111B`, `1111ב` first; `fallback_candidates` (`1111BT`) are queried only when no primary form exists (`get_candidates_batch`). `name_rank` orders candidates exact → Hebrew translation → BT → others (twins / partial search) and is part of `score_candidates` ranking (after topology, before distance).
+- **Point Verification dialog**: every column `Interactive` (widths saved in QSettings `GeoLevelGravi/point_dialog_widths`); 📍 next to Manual Name Override opens `ManualPointDialog` (name, E/N ITM, optional H) → a `BenchmarkRecord` with `hearot == MANUAL_REMARK` / locality `קואורדינטה ידנית`, handled as Use Selected Match and persisted in point_overrides like a DB pick (works for PKT rows too).
 - **Network Adjustment (LSA) Consolidation** (v1.1 November 2026): The legacy standard LSA implementation has been completely removed in favor of the unified Enhanced LSA engine (`GeoLevelEnhancedLSADialog`). All UI triggers (menu, dock buttons, signals) now route to a single `_run_lsa()` method that launches the Enhanced LSA dialog. The Enhanced LSA engine supports both Parametric (Ax+L) and Conditional (Bv+W) adjustment methods with automatic method selection, database integration, and comprehensive results display (adjusted heights, residuals, matrix diagnostics). Users no longer see separate "Network Adjustment (LSA)" and "Network Adjustment (Enhanced)" options — only the unified "Network Adjustment (LSA)" entry point, which opens the full-featured Enhanced LSA dialog.
 
 ---

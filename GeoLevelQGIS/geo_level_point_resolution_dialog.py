@@ -20,11 +20,14 @@ from __future__ import annotations
 import html
 from typing import Callable, Dict, List, Optional
 
-from qgis.PyQt.QtCore import Qt
+from qgis.PyQt.QtCore import Qt, QSettings
 from qgis.PyQt.QtGui import QColor, QBrush
 from qgis.PyQt.QtWidgets import (
     QComboBox,
     QDialog,
+    QDialogButtonBox,
+    QDoubleSpinBox,
+    QFormLayout,
     QHBoxLayout,
     QHeaderView,
     QLabel,
@@ -41,6 +44,94 @@ _TWIN_BG = QColor("#fff3cd")       # amber — forced choice between twins
 _BAD_FG = QColor("#9e9e9e")        # grey text — topology-inconsistent candidate
 
 _CHOOSE_PLACEHOLDER = "— choose one: twin points at the same location —"
+
+MANUAL_LOCALITY = "קואורדינטה ידנית / manual"
+MANUAL_REMARK = "Manual coordinates entered by the user (not from the DB)"
+_WIDTHS_KEY = "GeoLevelGravi/point_dialog_widths"
+# ITM (EPSG:2039) extent of Israel - values outside get a warning only
+_E_RANGE = (100000.0, 300000.0)
+_N_RANGE = (350000.0, 850000.0)
+
+
+def is_manual_record(rec) -> bool:
+    """True for a point whose coordinates the user typed in."""
+    return getattr(rec, "hearot", None) == MANUAL_REMARK
+
+
+class ManualPointDialog(QDialog):
+    """Name + E / N (ITM, EPSG:2039) + optional height of a point that is not
+    in the benchmark DB (or whose DB position is wrong)."""
+
+    def __init__(self, pid: str, rec=None, parent=None):
+        super().__init__(parent)
+        self.setWindowTitle(f"Manual coordinates / קואורדינטות ידניות — {pid}")
+        self.setMinimumWidth(380)
+        form = QFormLayout(self)
+        self.ed_name = QLineEdit(getattr(rec, "name", None) or pid)
+        self.ed_name.setToolTip("Name used in the project (default: the field ID)")
+        form.addRow("Point name / שם נקודה:", self.ed_name)
+
+        def spin(lo, hi, dec):
+            sp = QDoubleSpinBox()
+            sp.setRange(lo, hi)
+            sp.setDecimals(dec)
+            sp.setSingleStep(1.0)
+            sp.setGroupSeparatorShown(False)
+            return sp
+
+        self.sp_e = spin(0.0, 1_000_000.0, 3)
+        self.sp_n = spin(0.0, 2_000_000.0, 3)
+        self.sp_e.setValue(getattr(rec, "x", None) or 200000.0)
+        self.sp_n.setValue(getattr(rec, "y", None) or 600000.0)
+        form.addRow("E (Easting, ITM):", self.sp_e)
+        form.addRow("N (Northing, ITM):", self.sp_n)
+        self.ed_h = QLineEdit("" if getattr(rec, "gova_ort", None) is None
+                              else f"{rec.gova_ort:.4f}")
+        self.ed_h.setPlaceholderText("optional / לא חובה")
+        self.ed_h.setToolTip("Known orthometric height (m). Leave empty when the height "
+                             "is unknown - the point is then a position only.")
+        form.addRow("Height H (m):", self.ed_h)
+        note = QLabel("EPSG:2039 (Israel TM Grid). The point is used like a DB point "
+                      "and saved with the project.")
+        note.setWordWrap(True)
+        note.setStyleSheet("color: #666;")
+        form.addRow(note)
+        bb = QDialogButtonBox(QDialogButtonBox.Ok | QDialogButtonBox.Cancel)
+        bb.accepted.connect(self._accept)
+        bb.rejected.connect(self.reject)
+        form.addRow(bb)
+
+    def _accept(self):
+        if not self.ed_name.text().strip():
+            QMessageBox.warning(self, "Manual coordinates", "Enter a point name.")
+            return
+        h = self.ed_h.text().strip().replace(",", ".")
+        if h:
+            try:
+                float(h)
+            except ValueError:
+                QMessageBox.warning(self, "Manual coordinates", "Height must be a number.")
+                return
+        e, n = self.sp_e.value(), self.sp_n.value()
+        if not (_E_RANGE[0] <= e <= _E_RANGE[1] and _N_RANGE[0] <= n <= _N_RANGE[1]):
+            ans = QMessageBox.question(
+                self, "Manual coordinates",
+                f"E {e:.3f}  N {n:.3f} is outside Israel's ITM range "
+                f"(E {_E_RANGE[0]:.0f}–{_E_RANGE[1]:.0f}, N {_N_RANGE[0]:.0f}–{_N_RANGE[1]:.0f}).\n"
+                "Use it anyway?", QMessageBox.Yes | QMessageBox.No, QMessageBox.No)
+            if ans != QMessageBox.Yes:
+                return
+        self.accept()
+
+    def record(self):
+        from geolevel_db_manager import BenchmarkRecord
+        h = self.ed_h.text().strip().replace(",", ".")
+        return BenchmarkRecord(
+            ot_nekuda="", mispar_nekuda=0, name=self.ed_name.text().strip(),
+            gova_ort=float(h) if h else None, shem_darga_gova=None,
+            taarih_gova_ort=None, ot_nekuda_kfula=None, mispar_nekuda_kfula=None,
+            x=round(self.sp_e.value(), 3), y=round(self.sp_n.value(), 3),
+            kfar_aher_name=MANUAL_LOCALITY, objectid=None, hearot=MANUAL_REMARK)
 
 
 def _row_needs_forced_choice(records: list) -> bool:
@@ -226,9 +317,13 @@ class GeoLevelPointResolutionDialog(QDialog):
         self._table.setEditTriggers(QTableWidget.NoEditTriggers)
         self._table.setAlternatingRowColors(False)
         hdr = self._table.horizontalHeader()
-        for c in range(len(self._columns)):
-            hdr.setSectionResizeMode(c, QHeaderView.ResizeToContents)
-        hdr.setSectionResizeMode(1, QHeaderView.Stretch)
+        # Every column can be dragged wider / narrower by the user; widths
+        # are remembered between sessions (per column name).
+        hdr.setSectionResizeMode(QHeaderView.Interactive)
+        hdr.setStretchLastSection(True)
+        hdr.setMinimumSectionSize(60)
+        self._table.setHorizontalScrollMode(QTableWidget.ScrollPerPixel)
+        self._table.setWordWrap(False)
         self._table.verticalHeader().setVisible(False)
         root.addWidget(self._table)
 
@@ -249,6 +344,44 @@ class GeoLevelPointResolutionDialog(QDialog):
         btn_row.addWidget(self._btn_cancel)
         btn_row.addWidget(self._btn_confirm)
         root.addLayout(btn_row)
+
+    _DEFAULT_WIDTHS = {
+        "Field Point ID": 110,
+        "Reason": 330,
+        "Search DB": 170,
+        "Manual Name Override": 230,
+        "Handling Option": 220,
+    }
+
+    def _apply_column_widths(self) -> None:
+        saved = QSettings().value(_WIDTHS_KEY, {}) or {}
+        if not isinstance(saved, dict):
+            saved = {}
+        for c, name in enumerate(self._columns):
+            key = name.split("  (")[0]
+            w = saved.get(key)
+            try:
+                w = int(w) if w is not None else None
+            except (TypeError, ValueError):
+                w = None
+            if w is None:
+                w = self._DEFAULT_WIDTHS.get(key, 520 if c == 1 else 150)
+            self._table.setColumnWidth(c, max(60, min(w, 2000)))
+
+    def _save_column_widths(self) -> None:
+        saved = QSettings().value(_WIDTHS_KEY, {}) or {}
+        if not isinstance(saved, dict):
+            saved = {}
+        for c, name in enumerate(self._columns):
+            saved[name.split("  (")[0]] = self._table.columnWidth(c)
+        QSettings().setValue(_WIDTHS_KEY, saved)
+
+    def done(self, result) -> None:          # accept / reject / close
+        try:
+            self._save_column_widths()
+        except Exception:
+            pass
+        super().done(result)
 
     def _populate(self) -> None:
         self._table.setRowCount(len(self._target_points))
@@ -292,7 +425,18 @@ class GeoLevelPointResolutionDialog(QDialog):
             edit = QLineEdit()
             edit.setPlaceholderText("Optional: type exact DB name…")
             edit.textEdited.connect(lambda _t, p=pid: self._dirty.add(p))
-            self._table.setCellWidget(row, self._col("Manual Name Override"), edit)
+            mcell = QWidget()
+            mlay = QHBoxLayout(mcell)
+            mlay.setContentsMargins(0, 0, 0, 0)
+            mlay.setSpacing(2)
+            mlay.addWidget(edit)
+            btn_xy = QPushButton("📍")
+            btn_xy.setFixedWidth(28)
+            btn_xy.setToolTip("Add / edit this point at coordinates you enter "
+                              "(not in the DB, or a wrong DB position) — also for PKT points")
+            btn_xy.clicked.connect(lambda _=False, p=pid: self._on_manual_xy(p))
+            mlay.addWidget(btn_xy)
+            self._table.setCellWidget(row, self._col("Manual Name Override"), mcell)
             self._edits[pid] = edit
 
             handling_combo = QComboBox()
@@ -314,6 +458,7 @@ class GeoLevelPointResolutionDialog(QDialog):
             handling_combo.currentIndexChanged.connect(lambda _i, p=pid: self._dirty.add(p))
             self._table.setCellWidget(row, self._col("Handling Option"), handling_combo)
             self._handling[pid] = handling_combo
+        self._apply_column_widths()
 
     def _fill_combo(self, pid: str) -> None:
         """(Re)build the candidate dropdown and row highlight for *pid*."""
@@ -401,7 +546,7 @@ class GeoLevelPointResolutionDialog(QDialog):
         cls_str = rec.shem_darga_gova or "—"
         city_str = getattr(rec, "kfar_aher_name", None) or "—"
         parts = [
-            f"{rec.name}",
+            ("✎ " if is_manual_record(rec) else "") + f"{rec.name}",
             f"E {e_str}  N {n_str}",
             f"H {h_str}  ({cls_str})",
             city_str,
@@ -473,6 +618,32 @@ class GeoLevelPointResolutionDialog(QDialog):
             if combo.itemData(i) is not None and self._same(combo.itemData(i), hits[0]):
                 combo.setCurrentIndex(i)
                 break
+
+    def _on_manual_xy(self, pid: str) -> None:
+        """📍: enter the point's coordinates by hand; the point is then used
+        like a DB point (handling = Use Selected Match)."""
+        combo = self._combos[pid]
+        cur = combo.currentData()
+        existing = cur if is_manual_record(cur) else next(
+            (r for r in self._candidate_map.get(pid, []) if is_manual_record(r)), None)
+        dlg = ManualPointDialog(pid, existing, self)
+        if dlg.exec_() != QDialog.Accepted:
+            return
+        rec = dlg.record()
+        recs = [r for r in self._candidate_map.get(pid, []) if not is_manual_record(r)]
+        self._candidate_map[pid] = [rec] + recs
+        self._edits[pid].clear()
+        self._dirty.add(pid)
+        self._fill_combo(pid)
+        for i in range(combo.count()):
+            if is_manual_record(combo.itemData(i)):
+                combo.setCurrentIndex(i)
+                break
+        hc = self._handling.get(pid)
+        if hc is not None:
+            i = hc.findData("use_selected")
+            if i >= 0:
+                hc.setCurrentIndex(i)
 
     def _on_confirm(self) -> None:
         missing = []

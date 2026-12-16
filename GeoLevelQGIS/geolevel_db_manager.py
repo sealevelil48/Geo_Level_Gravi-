@@ -117,6 +117,15 @@ TOPO_FACTOR = 1.1
 TOPO_SLACK_M = 100.0
 
 
+def _name_rank(field_pid: str, rec) -> int:
+    """PointNormalizer.name_rank, or 0 when the normaliser is unavailable."""
+    try:
+        from core_logic.engine.point_normalizer import PointNormalizer
+        return PointNormalizer.name_rank(field_pid, rec)
+    except Exception:
+        return 0
+
+
 def _dist(a_x: float, a_y: float, b_x: float, b_y: float) -> float:
     return math.hypot(a_x - b_x, a_y - b_y)
 
@@ -909,6 +918,28 @@ class BenchmarkDBManager:
             sn: self._query_candidates(sn) for sn in all_unique
         }
 
+        # Second-choice translations (B -> BT) only for names that matched
+        # nothing: '1111B' is 1111/ב first and 1111/BT only when no 1111/ב.
+        if PointNormalizer:
+            fallback: Dict[str, List[str]] = {}
+            for pn in point_names:
+                if any(hits_by_search.get(v) for v in name_to_search_names[pn]):
+                    continue
+                try:
+                    fb = [v.upper() for v in PointNormalizer.fallback_candidates(pn)]
+                except Exception:
+                    fb = []
+                fb = [v for v in fb if v not in name_to_search_names[pn]]
+                if fb:
+                    fallback[pn] = fb
+            extra = sorted({v for vs in fallback.values() for v in vs} - set(hits_by_search))
+            if extra:
+                self.prefetch(extra)
+                for sn in extra:
+                    hits_by_search[sn] = self._query_candidates(sn)
+            for pn, fb in fallback.items():
+                name_to_search_names[pn] = name_to_search_names[pn] + fb
+
         if include_twins:              # twins of every hit, one query for all
             self.prefetch_twins([r for vs in hits_by_search.values() for r in vs])
         for pn in point_names:
@@ -930,6 +961,9 @@ class BenchmarkDBManager:
                             matches.append(copy.copy(tw))
                 self._annotate_twins(matches)
 
+            # Best name fit first (exact, then B -> ב, then B -> BT, then
+            # twins / others) - stable, so the DB order is kept within a tier
+            matches.sort(key=lambda r, p=pn: _name_rank(p, r))
             result[pn] = matches
 
         return result
@@ -1232,6 +1266,9 @@ class BenchmarkDBManager:
         def _rank(r: BenchmarkRecord):
             return (
                 r.topo_ok is False,
+                # the name read from the file wins over a nearer namesake:
+                # 1111B -> 1111/ב before 1111/BT (PointNormalizer.name_rank)
+                _name_rank(pid, r),
                 r.x is None,
                 r.dist_to_anchor_m if r.dist_to_anchor_m is not None else float("inf"),
             )

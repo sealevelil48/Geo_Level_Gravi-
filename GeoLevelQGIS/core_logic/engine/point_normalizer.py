@@ -49,6 +49,13 @@ class PointNormalizer:
         "Y": ["י"],
     }
 
+    # Free translations tried only when nothing matched the primary forms:
+    # the letter B of a field ID is first ב (primary, SINGLE_CHAR_MAP), and
+    # only then BT ("1111B" -> 1111/ב, else 1111/BT).
+    FALLBACK_SUFFIX_MAP: List[tuple] = [
+        ("B", ["BT"]),
+    ]
+
     _MAX_CANDIDATES = 32
 
     @staticmethod
@@ -110,3 +117,55 @@ class PointNormalizer:
                     return result
 
         return result
+
+    @classmethod
+    def fallback_candidates(cls, raw_pid: str) -> List[str]:
+        """Second-choice DB names for *raw_pid*, used only when none of
+        generate_search_candidates() exists in the DB: a trailing letter B
+        read as BT ('1111B' / '1111/B' -> '1111BT')."""
+        stripped = cls.strip_separators(raw_pid or "")
+        out: List[str] = []
+        m = re.fullmatch(r"(\d+)([A-Z]+)", stripped)
+        if not m:
+            return out
+        num, letters = m.groups()
+        for ascii_seq, options in cls.FALLBACK_SUFFIX_MAP:
+            if letters == ascii_seq:
+                for opt in options:
+                    cand = num + opt
+                    if cand not in out:
+                        out.append(cand)
+        return out
+
+    @staticmethod
+    def _record_forms(rec) -> List[str]:
+        """Separator-free uppercase name forms of a DB record."""
+        forms = []
+        name = getattr(rec, "name", None)
+        if name:
+            forms.append(PointNormalizer.strip_separators(name))
+        num = getattr(rec, "mispar_nekuda", None)
+        ot = getattr(rec, "ot_nekuda", None) or ""
+        if num not in (None, ""):
+            forms.append(PointNormalizer.strip_separators(f"{num}{ot}"))
+            forms.append(PointNormalizer.strip_separators(f"{ot}{num}"))
+        knum = getattr(rec, "mispar_nekuda_kfula", None)
+        if knum not in (None, ""):
+            kot = getattr(rec, "ot_nekuda_kfula", None) or ""
+            forms.append(PointNormalizer.strip_separators(f"{knum}{kot}"))
+        return [f for f in forms if f]
+
+    @classmethod
+    def name_rank(cls, field_pid: str, rec) -> int:
+        """How well a DB record's name fits the field ID (lower = better):
+        position of the record's name in generate_search_candidates()
+        (exact ASCII, then the Hebrew translation, e.g. B -> ב), then the
+        fallback translations (B -> BT), then anything else (found by a
+        partial search or as a twin)."""
+        cands = [cls.strip_separators(c) for c in cls.generate_search_candidates(field_pid or "")]
+        cands += cls.fallback_candidates(field_pid or "")
+        forms = set(cls._record_forms(rec))
+        for i, c in enumerate(cands):
+            if c in forms:
+                return i
+        return len(cands) + 1

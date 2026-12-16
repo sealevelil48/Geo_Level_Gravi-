@@ -17,7 +17,7 @@ from qgis.PyQt.QtWidgets import (
     QListWidget, QTabWidget, QTableWidget, QTableWidgetItem,
     QPushButton, QLabel, QTextEdit, QSplitter, QHeaderView,
     QAbstractItemView, QGroupBox, QComboBox, QFileDialog,
-    QMessageBox, QMenu, QAction
+    QMessageBox, QMenu, QAction, QLineEdit
 )
 from qgis.PyQt.QtCore import Qt, pyqtSignal
 from qgis.PyQt.QtGui import QColor, QFont
@@ -122,6 +122,8 @@ class GeoLevelDockWidget(QDockWidget):
     """Main dock widget."""
 
     line_selected         = pyqtSignal(int)
+    # "Select on map" button: True = the map click-to-select tool is active
+    map_pick_toggled      = pyqtSignal(bool)
     adjust_line_requested = pyqtSignal(int)
     lsa_requested         = pyqtSignal()
     files_added           = pyqtSignal(list, str, str)
@@ -179,6 +181,21 @@ class GeoLevelDockWidget(QDockWidget):
         lbl.setStyleSheet("font-weight: bold;")
         vbox.addWidget(lbl)
 
+        # Filter the files by a point name ("6191" -> every line that starts,
+        # ends or passes through a point whose name begins with 6191)
+        self.line_filter = QLineEdit()
+        self.line_filter.setPlaceholderText("🔍 Search point / חיפוש נקודה")
+        self.line_filter.setClearButtonEnabled(True)
+        self.line_filter.setToolTip(
+            "Show only the lines in which a point whose name starts with this text "
+            "appears (start, end or a setup point). Also matches the file name.")
+        self.line_filter.textChanged.connect(self._apply_line_filter)
+        vbox.addWidget(self.line_filter)
+        self.lbl_filter = QLabel("")
+        self.lbl_filter.setStyleSheet("color: #666; font-size: 8pt;")
+        self.lbl_filter.setVisible(False)
+        vbox.addWidget(self.lbl_filter)
+
         self.line_list = _DropListWidget()
         self.line_list.files_dropped.connect(self._on_files_dropped)
         self.line_list.setSelectionMode(QAbstractItemView.SingleSelection)
@@ -204,6 +221,14 @@ class GeoLevelDockWidget(QDockWidget):
         self.btn_toggle_use.clicked.connect(self._on_toggle_use)
         toggle_row.addWidget(self.btn_toggle_use)
         vbox.addLayout(toggle_row)
+
+        self.btn_map_pick = QPushButton("🖱 Select on Map / בחירה במפה")
+        self.btn_map_pick.setCheckable(True)
+        self.btn_map_pick.setToolTip(
+            "Click a leveling line on the map to select it here. Dragging still "
+            "pans the map. Turn off to go back to the previous map tool.")
+        self.btn_map_pick.toggled.connect(self.map_pick_toggled.emit)
+        vbox.addWidget(self.btn_map_pick)
 
         grp = QGroupBox("Precision Class")
         gvbox = QVBoxLayout(grp)
@@ -460,6 +485,7 @@ class GeoLevelDockWidget(QDockWidget):
         self.btn_edit_points.setEnabled(bool(lines))
 
         self._refresh_val_table()
+        self._apply_line_filter()
 
     def populate_line_details(self, line):
         """Fill the Line Details tab for a given LevelingLine."""
@@ -553,6 +579,88 @@ class GeoLevelDockWidget(QDockWidget):
 
     def get_current_index(self):
         return self.line_list.currentRow()
+
+    # ------------------------------------------------------------------ #
+    # Point-name filter of the Leveling Lines list
+    # ------------------------------------------------------------------ #
+
+    @staticmethod
+    def _norm_pid(text) -> str:
+        """'6191/ב' / '6191 B' -> '6191ב' / '6191B' (separators dropped)."""
+        import re
+        return re.sub(r"[\s/\-_.]", "", str(text or "")).upper()
+
+    @classmethod
+    def line_matches(cls, line, query: str) -> bool:
+        """True when *line* holds a point whose name starts with *query*
+        (separators ignored: '6191' finds 6191/ב, 6191B, 6191/MPI), or the
+        file name contains it."""
+        q = cls._norm_pid(query)
+        if not q:
+            return True
+        names = [line.start_point, line.end_point]
+        for st in getattr(line, "setups", []) or []:
+            names.append(getattr(st, "from_point", None))
+            names.append(getattr(st, "to_point", None))
+        for n in names:
+            if n and cls._norm_pid(n).startswith(q):
+                return True
+        return q in cls._norm_pid(os.path.basename(getattr(line, "filename", "") or ""))
+
+    def _apply_line_filter(self, *_args) -> None:
+        """Hide the list rows that do not match the search box (rows stay
+        in place, so row index == line index everywhere)."""
+        query = self.line_filter.text().strip() if hasattr(self, "line_filter") else ""
+        shown = 0
+        for i, line in enumerate(self._lines):
+            item = self.line_list.item(i)
+            if item is None:
+                continue
+            ok = self.line_matches(line, query)
+            item.setHidden(not ok)
+            shown += int(ok)
+        if query:
+            self.lbl_filter.setText(f"{shown} of {len(self._lines)} lines contain '{query}'")
+            self.lbl_filter.setVisible(True)
+            cur = self.line_list.currentRow()
+            if (cur < 0 or self.line_list.item(cur) is None
+                    or self.line_list.item(cur).isHidden()):
+                first = next((i for i in range(self.line_list.count())
+                              if not self.line_list.item(i).isHidden()), -1)
+                if first >= 0:
+                    self.line_list.setCurrentRow(first)
+        else:
+            self.lbl_filter.setVisible(False)
+
+    def select_row(self, idx: int) -> None:
+        """Highlight line *idx* in the list (and its details / validation)
+        WITHOUT emitting line_selected - used when the map selected it."""
+        if not (0 <= idx < len(self._lines)):
+            return
+        item = self.line_list.item(idx)
+        if item is not None and item.isHidden():
+            # selected on the map but filtered out: clear the filter
+            self.line_filter.blockSignals(True)
+            self.line_filter.clear()
+            self.line_filter.blockSignals(False)
+            self._apply_line_filter()
+        self.line_list.blockSignals(True)
+        self.line_list.setCurrentRow(idx)
+        self.line_list.blockSignals(False)
+        if item is not None:
+            self.line_list.scrollToItem(item, QAbstractItemView.PositionAtCenter)
+        self._current_idx = idx
+        line = self._lines[idx]
+        self.populate_line_details(line)
+        if idx < len(self._val_results):
+            _, vr = self._val_results[idx]
+            self._show_val_detail(vr)
+        self.btn_adjust_line.setEnabled(True)
+        self.btn_toggle_dir.setEnabled(True)
+        self.btn_toggle_use.setEnabled(True)
+        self.val_table.blockSignals(True)
+        self.val_table.selectRow(idx)
+        self.val_table.blockSignals(False)
 
     def select_line_by_filename(self, filename):
         for i, line in enumerate(self._lines):
@@ -1083,6 +1191,10 @@ class GeoLevelDockWidget(QDockWidget):
         self._current_idx = -1
 
         # Left panel
+        self.line_filter.blockSignals(True)
+        self.line_filter.clear()
+        self.line_filter.blockSignals(False)
+        self.lbl_filter.setVisible(False)
         self.line_list.clear()
         self.btn_toggle_dir.setEnabled(False)
         self.btn_toggle_use.setEnabled(False)

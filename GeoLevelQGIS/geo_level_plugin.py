@@ -16,7 +16,7 @@ from qgis.PyQt.QtWidgets import (
     QDialog, QVBoxLayout, QHBoxLayout, QGroupBox, QPushButton,
     QLabel, QTableWidget, QHeaderView, QSplitter, QWidget
 )
-from qgis.PyQt.QtCore import Qt
+from qgis.PyQt.QtCore import Qt, QTimer
 from qgis.PyQt.QtGui import QColor
 from qgis.core import (
     QgsMessageLog, Qgis, QgsVectorLayer, QgsProject
@@ -374,6 +374,8 @@ class GeoLevelPlugin:
         proj_menu.addSeparator()
         proj_menu.addAction("Save Project As (.gpkg)…").triggered.connect(self._save_project)
         proj_menu.addAction("Load Project (.gpkg)…").triggered.connect(self._load_project)
+        self._recent_menu = proj_menu.addMenu("Recent Projects / פרויקטים אחרונים")
+        self._recent_menu.aboutToShow.connect(self._fill_recent_menu)
         proj_menu.addSeparator()
         proj_menu.addAction("Export Results (REZ / GeoJSON)…").triggered.connect(self._export_results)
         proj_menu.addAction("Export Project as ZIP…").triggered.connect(self._export_project_zip)
@@ -408,6 +410,10 @@ class GeoLevelPlugin:
 
         # Map-to-dock sync: watch for new layers being added
         QgsProject.instance().layerWasAdded.connect(self._prepare_layer_signals)
+        # A QGIS project (.qgz) saved with an earlier Geo Level project's layers
+        # brings them back on open: drop those stale layers.
+        QgsProject.instance().readProject.connect(self._on_qgis_project_read)
+        QTimer.singleShot(0, self._purge_stale_plugin_layers)
 
         # Create dock (hidden until first use)
         self._create_dock()
@@ -428,6 +434,18 @@ class GeoLevelPlugin:
             QgsProject.instance().layerWasAdded.disconnect(self._prepare_layer_signals)
         except Exception:
             pass
+        try:
+            QgsProject.instance().readProject.disconnect(self._on_qgis_project_read)
+        except Exception:
+            pass
+        self._set_map_pick(False)
+        tool = getattr(self, "_pick_tool", None)
+        if tool is not None:
+            try:
+                tool.deactivated.disconnect(self._on_pick_tool_deactivated)
+            except Exception:
+                pass
+            self._pick_tool = None
         if getattr(self, "_log_capture", None) is not None:
             self._log_capture.uninstall()
             self._log_capture = None
@@ -447,6 +465,7 @@ class GeoLevelPlugin:
         self.dock.hide()
 
         self.dock.line_selected.connect(self._on_line_selected)
+        self.dock.map_pick_toggled.connect(self._set_map_pick)
         self.dock.adjust_line_requested.connect(self._adjust_single_line)
         self.dock.lsa_requested.connect(lambda: self._run_lsa())
         self.dock.files_added.connect(self._process_files)
@@ -558,23 +577,263 @@ class GeoLevelPlugin:
     # ------------------------------------------------------------------
 
     def _prepare_layer_signals(self, layer):
-        """Connect selectionChanged for any 'Geodetic Results' layer."""
-        if layer.name() == "Geodetic Results":
-            layer.selectionChanged.connect(lambda: self._sync_dock_to_map(layer))
+        """Connect selectionChanged for any 'Geodetic Results' layer (once)."""
+        if layer.name() == "Geodetic Results" and not layer.property("geolevel_sync"):
+            layer.setProperty("geolevel_sync", True)
+            layer.selectionChanged.connect(lambda *_a, l=layer: self._sync_dock_to_map(l))
+
+    def _results_layer(self):
+        """The current 'Geodetic Results' line layer (or None)."""
+        if self._layer is not None:
+            try:
+                if self._layer.isValid():
+                    return self._layer
+            except RuntimeError:          # C++ layer already deleted
+                self._layer = None
+        hits = QgsProject.instance().mapLayersByName("Geodetic Results")
+        return hits[-1] if hits else None
+
+    def _line_index_of_feature(self, feat) -> int:
+        """Index in self._lines of the line drawn by *feat* (-1 if none):
+        same file name, the endpoints decide between equal names."""
+        fields = feat.fields()
+
+        def val(name):
+            i = fields.indexOf(name)
+            v = feat.attribute(i) if i >= 0 else None
+            return "" if v is None else str(v)
+
+        fn, sp, ep = val("filename"), val("start_point"), val("end_point")
+        if not fn:
+            return -1
+        hits = [i for i, ln in enumerate(self._lines)
+                if ln.filename == fn
+                or os.path.basename(ln.filename or "") == os.path.basename(fn)]
+        if len(hits) > 1 and (sp or ep):
+            exact = [i for i in hits if self._lines[i].start_point == sp
+                     and self._lines[i].end_point == ep]
+            hits = exact or hits
+        return hits[0] if hits else -1
+
+    def _feature_of_line(self, layer, idx: int):
+        """The line feature that draws self._lines[idx] (matched by file name
+        and endpoints - never by position: the layer's feature order is not
+        the list order)."""
+        if layer is None or not (0 <= idx < len(self._lines)):
+            return None
+        ln = self._lines[idx]
+        fi = layer.fields().indexOf("filename")
+        if fi < 0:
+            return None
+        base = os.path.basename(ln.filename or "")
+        cands = []
+        for f in layer.getFeatures():
+            g = f.geometry()
+            if g is None or g.isEmpty():
+                continue
+            fn = str(f.attribute(fi) or "")
+            if fn == ln.filename or os.path.basename(fn) == base:
+                cands.append(f)
+        if len(cands) > 1:
+            si = layer.fields().indexOf("start_point")
+            ei = layer.fields().indexOf("end_point")
+            if si >= 0 and ei >= 0:
+                exact = [f for f in cands if str(f.attribute(si)) == ln.start_point
+                         and str(f.attribute(ei)) == ln.end_point]
+                cands = exact or cands
+        return cands[0] if cands else None
 
     def _sync_dock_to_map(self, layer):
-        """When a feature is selected on the map, highlight it in the dock and populate details."""
-        selected_ids = layer.selectedFeatureIds()
-        if not selected_ids or not self.dock:
+        """A line selected on the map -> the same line highlighted in the
+        Leveling Lines list (details + validation) and centred on the map."""
+        if getattr(self, "_syncing_selection", False) or not self.dock:
             return
-        feat = layer.getFeature(selected_ids[0])
-        filename = feat["filename"] if feat.fields().indexOf("filename") >= 0 else None
-        if filename:
-            self.dock.select_line_by_filename(filename)
-            # Trigger the same logic as if the user clicked the list manually
-            idx = self.dock.get_current_index()
-            if idx >= 0 and idx < len(self._lines):
-                self._on_line_selected(idx)
+        try:
+            selected_ids = layer.selectedFeatureIds()
+        except RuntimeError:
+            return
+        if not selected_ids:
+            return
+        idx = self._line_index_of_feature(layer.getFeature(selected_ids[0]))
+        if idx < 0:
+            return
+        self._syncing_selection = True
+        try:
+            self.dock.select_row(idx)
+            self.dock.update_validation_tab(self._lines[idx])
+            self._zoom_to_line_feature(idx, select=False)
+        finally:
+            self._syncing_selection = False
+
+    # -- Select on map (pan + click) -----------------------------------
+
+    def _set_map_pick(self, on: bool) -> None:
+        """Turn the click-to-select map tool on / off."""
+        canvas = self.iface.mapCanvas()
+        tool = getattr(self, "_pick_tool", None)
+        if on:
+            if tool is None:
+                from geo_level_map_tools import PanPickTool
+                tool = PanPickTool(canvas)
+                tool.picked.connect(self._on_map_picked)
+                tool.deactivated.connect(self._on_pick_tool_deactivated)
+                self._pick_tool = tool
+            if canvas.mapTool() is not tool:
+                self._prev_map_tool = canvas.mapTool()
+                canvas.setMapTool(tool)
+        elif tool is not None and canvas.mapTool() is tool:
+            prev = getattr(self, "_prev_map_tool", None)
+            try:
+                if prev is not None:
+                    canvas.setMapTool(prev)
+                else:
+                    canvas.unsetMapTool(tool)
+            except RuntimeError:
+                canvas.unsetMapTool(tool)
+        try:
+            if self.dock and self.dock.btn_map_pick.isChecked() != bool(on):
+                self.dock.btn_map_pick.blockSignals(True)
+                self.dock.btn_map_pick.setChecked(bool(on))
+                self.dock.btn_map_pick.blockSignals(False)
+        except RuntimeError:                 # dock already deleted (QGIS closing)
+            pass
+
+    def _on_pick_tool_deactivated(self) -> None:
+        """The user chose another QGIS tool: un-press the dock button."""
+        try:
+            if self.dock and self.dock.btn_map_pick.isChecked():
+                self.dock.btn_map_pick.blockSignals(True)
+                self.dock.btn_map_pick.setChecked(False)
+                self.dock.btn_map_pick.blockSignals(False)
+        except RuntimeError:                 # dock already deleted (QGIS closing)
+            pass
+
+    def _auto_map_pick(self) -> None:
+        """After lines are loaded: when the plain Pan tool is active, switch to
+        Select on Map (it pans the same way), so a click selects a line."""
+        try:
+            from qgis.gui import QgsMapToolPan
+            cur = self.iface.mapCanvas().mapTool()
+            if cur is None or (isinstance(cur, QgsMapToolPan)
+                               and cur is not getattr(self, "_pick_tool", None)):
+                self._set_map_pick(True)
+        except Exception:
+            pass
+
+    def _on_map_picked(self, point) -> None:
+        """Plain click on the map: select the nearest leveling line."""
+        from geo_level_map_tools import nearest_feature
+        layer = self._results_layer()
+        feat = nearest_feature(layer, point, self.iface.mapCanvas())
+        if feat is None:
+            return
+        layer.selectByIds([feat.id()])        # -> _sync_dock_to_map
+
+    # ------------------------------------------------------------------
+    # Recent projects / stale layers
+    # ------------------------------------------------------------------
+
+    _RECENT_KEY = "GeoLevelGravi/recent_projects"
+    _RECENT_MAX = 5
+
+    def _recent_projects(self) -> list:
+        from qgis.PyQt.QtCore import QSettings
+        v = QSettings().value(self._RECENT_KEY, [])
+        if isinstance(v, str):
+            v = [v]
+        return [p for p in (v or []) if isinstance(p, str) and p]
+
+    def _remember_project(self, path: str) -> None:
+        """Put *path* (a project .gpkg) on top of the recent-projects list."""
+        if not path:
+            return
+        from qgis.PyQt.QtCore import QSettings
+        path = os.path.abspath(path)
+        key = os.path.normcase(path)
+        items = [path] + [p for p in self._recent_projects()
+                          if os.path.normcase(os.path.abspath(p)) != key]
+        QSettings().setValue(self._RECENT_KEY, items[: self._RECENT_MAX])
+
+    def _fill_recent_menu(self) -> None:
+        menu = self._recent_menu
+        menu.clear()
+        items = self._recent_projects()
+        if not items:
+            act = menu.addAction("(no recent projects)")
+            act.setEnabled(False)
+            return
+        for i, p in enumerate(items, 1):
+            label = f"&{i}  {os.path.splitext(os.path.basename(p))[0]}"
+            act = menu.addAction(label)
+            act.setToolTip(p)
+            act.setStatusTip(p)
+            if not os.path.isfile(p):
+                act.setText(label + "   (missing)")
+                act.setEnabled(False)
+            act.triggered.connect(lambda _=False, path=p: self._open_recent(path))
+        menu.addSeparator()
+        menu.addAction("Clear list").triggered.connect(self._clear_recent)
+
+    def _open_recent(self, path: str) -> None:
+        if not os.path.isfile(path):
+            QMessageBox.warning(self.iface.mainWindow(), "Recent Projects",
+                                f"The project file no longer exists:\n{path}")
+            return
+        self._open_project_file(path)
+
+    def _clear_recent(self) -> None:
+        from qgis.PyQt.QtCore import QSettings
+        QSettings().remove(self._RECENT_KEY)
+
+    def _plugin_layer_names(self) -> set:
+        import geo_level_plan as gpl
+        return {"Geodetic Results", "Geodetic Points",
+                gpl.PLAN_POINTS_NAME, gpl.PLAN_LINES_NAME}
+
+    def _purge_stale_plugin_layers(self) -> int:
+        """Remove Geo Level layers / groups that do not belong to the project
+        open in the plugin (left in a saved QGIS project, or from an earlier
+        Geo Level project).  The control-points layer and every other user
+        layer stay.  Returns the number of layers removed."""
+        import geo_level_plan as gpl
+        proj = QgsProject.instance()
+        own_files = {os.path.normcase(os.path.abspath(p))
+                     for p in (self._gpkg_path, self._plan_gpkg) if p}
+        keep = set()
+        try:
+            if self._lines and self._layer is not None and self._layer.isValid():
+                keep.add(self._layer.id())
+        except RuntimeError:                 # C++ layer already deleted
+            self._layer = None
+        for lyr in proj.mapLayers().values():
+            src = lyr.source().split("|")[0]
+            if src and os.path.normcase(os.path.abspath(src)) in own_files:
+                keep.add(lyr.id())
+            elif self._lines and lyr.providerType() == "memory":
+                keep.add(lyr.id())           # layers of the open, unsaved load
+        names = self._plugin_layer_names()
+        stale = [l for l in proj.mapLayers().values()
+                 if l.name() in names and l.id() not in keep]
+        for lyr in stale:
+            proj.removeMapLayer(lyr.id())
+        for grp in (gpl.EXEC_GROUP, gpl.PLAN_GROUP):
+            self._drop_empty_group(grp)
+        if stale:
+            msg = f"Removed {len(stale)} leftover Geo Level layer(s) of a previous project."
+            QgsMessageLog.logMessage(msg, "GeoLevelPlugin", level=Qgis.Info)
+            if self.dock:
+                self.dock.log(msg)
+        return len(stale)
+
+    def _on_qgis_project_read(self, *_args) -> None:
+        """A QGIS project was opened: drop the Geo Level layers it carried and
+        show the plugin's own project again, if one is open."""
+        self._layer = None
+        self._purge_stale_plugin_layers()
+        if self._gpkg_path and os.path.isfile(self._gpkg_path) and self._lines:
+            self._add_gpkg_layers(self._gpkg_path)
+        if self._plan_gpkg and os.path.isfile(self._plan_gpkg) and not self._plan_layers():
+            self._load_plan_layers(self._plan_gpkg)
 
     # ------------------------------------------------------------------
     # File loading / processing
@@ -621,6 +880,9 @@ class GeoLevelPlugin:
         # later "Add Files".
         load_remap = dict(getattr(self, "_pending_pid_remap", None) or {})
         self._pending_pid_remap = {}
+        if not self._lines:
+            # Fresh load: no drawings of an earlier project may stay on the map
+            self._purge_stale_plugin_layers()
         leveling_class = leveling_class or self._last_class or "H3"
         # Files added to an open project always go to its project folder
         if self._lines and self._project_dir and os.path.isdir(self._project_dir):
@@ -819,6 +1081,7 @@ class GeoLevelPlugin:
         self._log_elapsed("Map layers + GeoPackage", _t_map)
         self._show_dock()
         self.dock.load_lines(self._lines, self._val_results)
+        self._auto_map_pick()
         self._log_elapsed("Load files (total)", _t_load)
 
         s = result["summary"]
@@ -959,7 +1222,7 @@ class GeoLevelPlugin:
         selected_line = self._lines[idx]
         self.dock.populate_line_details(selected_line)
         self.dock.update_validation_tab(selected_line)
-        self._zoom_to_line_feature(idx)
+        self._zoom_to_line_feature(idx, select=True)
 
     def _on_override_changed(self, filename: str, new_status: str):
         """Update the 'status' attribute on the matching line feature in the
@@ -1006,19 +1269,34 @@ class GeoLevelPlugin:
                 "GeoLevelGravi", Qgis.Info,
             )
 
-    def _zoom_to_line_feature(self, idx: int):
-        if not self._layer or not self._layer.isValid():
+    def _zoom_to_line_feature(self, idx: int, select: bool = True):
+        """Centre the map on line *idx* (its own feature, found by file name)
+        and, when *select*, highlight it on the map."""
+        layer = self._results_layer()
+        feat = self._feature_of_line(layer, idx)
+        if feat is None:
             return
-        line_features = [
-            f for f in self._layer.getFeatures()
-            if f.geometry() and f.geometry().type() == 1
-        ]
-        if idx >= len(line_features):
-            return
-        bbox = line_features[idx].geometry().boundingBox()
+        if select:
+            self._syncing_selection = True
+            try:
+                layer.selectByIds([feat.id()])
+            finally:
+                self._syncing_selection = False
+        bbox = feat.geometry().boundingBox()
+        canvas = self.iface.mapCanvas()
+        try:
+            from qgis.core import QgsCoordinateTransform
+            dst = canvas.mapSettings().destinationCrs()
+            if layer.crs().isValid() and dst.isValid() and layer.crs() != dst:
+                bbox = QgsCoordinateTransform(layer.crs(), dst,
+                                              QgsProject.instance()).transformBoundingBox(bbox)
+        except Exception:
+            pass
+        if bbox.width() == 0 and bbox.height() == 0:
+            bbox.grow(50)
         bbox.scale(1.2)
-        self.iface.mapCanvas().setExtent(bbox)
-        self.iface.mapCanvas().refresh()
+        canvas.setExtent(bbox)
+        canvas.refresh()
 
     # ------------------------------------------------------------------
     # Project menu actions
@@ -1134,6 +1412,7 @@ class GeoLevelPlugin:
                 self._project_method = info.get("method") or self._project_method
                 if self.dock:
                     self.dock.set_project_settings(self._last_class, self._project_method)
+            self._remember_project(real)
             return True
         if not self._load_project_from_gpkg(real, None, "", {}):
             QMessageBox.warning(
@@ -1145,6 +1424,8 @@ class GeoLevelPlugin:
         self._set_project_dir(os.path.dirname(real))
         self._last_parent_dir = os.path.dirname(os.path.dirname(real))
         self._restore_plan(plan)
+        self._remember_project(real)
+        self._auto_map_pick()
         return True
 
     def _open_legacy_glp(self, path: str) -> None:
@@ -1462,6 +1743,7 @@ class GeoLevelPlugin:
             return ""
 
         self._gpkg_path = written
+        self._remember_project(written)
         if not self._add_gpkg_layers(written):
             self._add_result_layers(mem_lines, mem_pts)
         if plan_moved:
@@ -1908,6 +2190,7 @@ class GeoLevelPlugin:
         self._set_project_dir(folder)
         self._plan_gpkg = plan
         self._load_plan_layers(plan, edit=True)
+        self._remember_project(plan)
         if self.dock:
             self.dock.log(f"New project: {name}  survey {info['survey_start']} - "
                           f"{info['survey_end']}  class {self._last_class}  "
@@ -1951,6 +2234,7 @@ class GeoLevelPlugin:
         self._remove_plan_layers()
         self._plan_gpkg = ""
         self._project_info = {}
+        self._purge_stale_plugin_layers()
 
         # Wipe the dock UI
         if self.dock:
@@ -1998,6 +2282,7 @@ class GeoLevelPlugin:
         """Execution (measurement / adjustment) layer -> "ביצוע" group."""
         QgsProject.instance().addMapLayer(layer, False)   # layerWasAdded still fires
         self._layer_group(self._exec_group_name()).addLayer(layer)
+        self._prepare_layer_signals(layer)                # map -> list sync (once)
 
     def _plan_layers(self) -> list:
         """Planning layers on the map (read from the current plan GPKG, or
@@ -2252,6 +2537,7 @@ class GeoLevelPlugin:
         self._last_output_dir = os.path.dirname(path)
         self._set_project_dir(os.path.dirname(path))
         self._restore_plan(self._safe_plan_path(path))
+        self._remember_project(self._plan_gpkg)
         return self._plan_gpkg
 
     def _show_project_properties(self):
