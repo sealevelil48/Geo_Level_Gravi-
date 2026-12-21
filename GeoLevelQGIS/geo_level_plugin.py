@@ -1383,22 +1383,34 @@ class GeoLevelPlugin:
             if reply != QMessageBox.Yes:
                 return
             self._autosave_gpkg()
-        from geo_level_gpkg import is_network_path
-        if is_network_path(path) or not os.path.isfile(path):
+        # *path* was chosen by the user (Open dialog, drop, Recent Projects):
+        # a mapped / network drive is fine.  NOT os.path.realpath: on Windows
+        # it turns a mapped drive (T:\...) into \\server\share\..., which the
+        # untrusted-path guard then refused - silently, so nothing opened.
+        path = self._user_path(path)
+        if self.dock:
+            self.dock.log(f"Opening project: {path}")
+        if not os.path.isfile(path):
+            QMessageBox.warning(self.iface.mainWindow(), "Open Project",
+                                f"The file was not found:\n{path}")
             return
         if os.path.splitext(path)[1].lower() == ".gpkg":
-            self._open_project_gpkg(os.path.realpath(path))
+            self._open_project_gpkg(path)
         else:
             self._open_legacy_glp(path)
+
+    @staticmethod
+    def _user_path(p: str) -> str:
+        """Absolute, normalised form of a path the user picked - drive letter
+        kept as typed (no realpath: that maps a T: drive to a UNC path)."""
+        return os.path.abspath(os.path.normpath(str(p))) if p else ""
 
     def _open_project_gpkg(self, real: str) -> bool:
         """The GPKG is the whole project: execution (lv_* + geo_* layers,
         source file list) and planning layers.  A GPKG with planning layers
-        only (New Project, nothing measured yet) opens as a planning project."""
-        from geo_level_gpkg import is_network_path
-        if is_network_path(real):
-            return False
-        plan = self._safe_plan_path(real)
+        only (New Project, nothing measured yet) opens as a planning project.
+        *real* is a path the user picked (trusted, may be on a network drive)."""
+        plan = self._safe_plan_path(real, trusted=True)
         if plan and not self._gpkg_has_lines(real):
             self._reset_project_state()
             self._set_project_name(os.path.splitext(os.path.basename(real))[0])
@@ -1464,7 +1476,7 @@ class GeoLevelPlugin:
             self._set_project_name(os.path.splitext(os.path.basename(gpkg))[0])
             self._set_project_dir(os.path.dirname(gpkg))
             self._last_parent_dir = os.path.dirname(os.path.dirname(gpkg))
-            self._restore_plan(self._safe_plan_path(gpkg))
+            self._restore_plan(self._safe_plan_path(gpkg, trusted=True))
             return
         cls = cls or "H3"
         method = data.get("method")
@@ -2449,12 +2461,19 @@ class GeoLevelPlugin:
                           level="WARNING")
 
     @staticmethod
-    def _safe_plan_path(p: str) -> str:
-        """Local, existing GeoPackage holding both plan layers -> its real
-        path; anything else (network path, missing, wrong content) -> ''."""
+    def _safe_plan_path(p: str, trusted: bool = False) -> str:
+        """Existing GeoPackage holding both plan layers -> its path, else ''.
+        trusted=True: a file the user opened himself (kept as given, network
+        drives allowed).  trusted=False: a path read from a project file -
+        must be local (no UNC / mapped-to-UNC path)."""
         import geo_level_plan as gpl
         from geo_level_gpkg import is_network_path
-        if not isinstance(p, str) or not p or is_network_path(p):
+        if not isinstance(p, str) or not p:
+            return ""
+        if trusted:
+            real = os.path.abspath(os.path.normpath(p))
+            return real if gpl.is_valid_plan_gpkg(real) else ""
+        if is_network_path(p):
             return ""
         real = os.path.realpath(p)
         if is_network_path(real) or not gpl.is_valid_plan_gpkg(real):
@@ -2518,7 +2537,7 @@ class GeoLevelPlugin:
             QMessageBox.warning(self.iface.mainWindow(), "Geo Level Gravi",
                                 f"Could not add the planning layers:\n{exc}")
             return
-        self._restore_plan(self._safe_plan_path(gpkg))
+        self._restore_plan(self._safe_plan_path(gpkg, trusted=True))
         for lyr in self._plan_layers():
             lyr.startEditing()
 
@@ -2536,7 +2555,7 @@ class GeoLevelPlugin:
         self._set_project_name(os.path.splitext(os.path.basename(path))[0])
         self._last_output_dir = os.path.dirname(path)
         self._set_project_dir(os.path.dirname(path))
-        self._restore_plan(self._safe_plan_path(path))
+        self._restore_plan(self._safe_plan_path(path, trusted=True))
         self._remember_project(self._plan_gpkg)
         return self._plan_gpkg
 
@@ -3623,7 +3642,8 @@ class GeoLevelPlugin:
         from geo_level_gpkg import is_network_path
         combined, combined_class, missing = [], None, []
         for p in paths:
-            if is_network_path(p) or not os.path.isfile(p):
+            p = self._user_path(p)
+            if not os.path.isfile(p):
                 continue
             files, cls = self._project_source_files(p)
             combined_class = combined_class or cls

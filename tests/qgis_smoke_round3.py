@@ -167,5 +167,20 @@ check("✎" in dlg2._combos["PKT26"].currentText(), "manual record shown in the 
 d = P._record_to_dict(r); r2 = P._record_from_dict(d)
 check(is_manual_record(r2) and r2.x == r.x, "manual record survives save / reopen")
 
+# ---------------------------------------------------------------- mapped network drive
+# Windows realpath() turns a mapped drive (T:\\...) into \\\\server\\share\\...;
+# a project the user opens there must still open (it silently did nothing).
+P._reset_project_state()
+check(not P._lines, "reset before mapped-drive test")
+with mock.patch.object(glp.os.path, "realpath", lambda p: "\\\\server\\share\\" + os.path.basename(p)):
+    P._open_project_file(gp1)
+check(len(P._lines) == 46 and os.path.normcase(P._gpkg_path) == os.path.normcase(os.path.abspath(gp1)),
+      "project on a mapped network drive opens (realpath -> UNC no longer refused)")
+P._reset_project_state()
+warned = []
+with mock.patch.object(glp.QMessageBox, "warning", lambda *a, **k: warned.append(a[2])):
+    P._open_project_file(os.path.join(tempfile.mkdtemp(), "missing.gpkg"))
+check(warned and "not found" in warned[0], "missing project file -> a message, not silence")
+
 print("\nALL PASSED" if not FAILS else f"\n{len(FAILS)} FAILED")
 app.exitQgis(); sys.exit(1 if FAILS else 0)
