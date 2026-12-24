@@ -374,6 +374,8 @@ class GeoLevelPlugin:
         proj_menu.addSeparator()
         proj_menu.addAction("Save Project As (.gpkg)…").triggered.connect(self._save_project)
         proj_menu.addAction("Load Project (.gpkg)…").triggered.connect(self._load_project)
+        proj_menu.addAction("Redraw Network / ציור הרשת מחדש").triggered.connect(
+            self._redraw_network)
         self._recent_menu = proj_menu.addMenu("Recent Projects / פרויקטים אחרונים")
         self._recent_menu.aboutToShow.connect(self._fill_recent_menu)
         proj_menu.addSeparator()
@@ -1068,9 +1070,30 @@ class GeoLevelPlugin:
         # labels) once at the end instead of after every step.
         _t_map = _time.perf_counter()
         with _frozen_canvas(self.iface):
-            self._load_line_layer(result["lines_geojson"], result["line_style"], new_lines)
-            self._load_point_layer(result.get("points_geojson", ""),
-                                   result.get("point_style", ""))
+            files = {"lines_geojson": result["lines_geojson"],
+                     "line_style": result["line_style"],
+                     "points_geojson": result.get("points_geojson", ""),
+                     "point_style": result.get("point_style", "")}
+            if n_prev_lines:
+                # Files added to an open project: draw the WHOLE network again.
+                # Drawing only the new batch estimated each PKT from that batch
+                # alone, so PKT17 sat at a different place in every batch and
+                # the lines no longer met.
+                self._remove_result_layers()
+                self._rebuild_counter = getattr(self, "_rebuild_counter", 0) + 1
+                try:
+                    from core_logic.process import export_layers
+                    files = export_layers(
+                        self._lines, output_dir,
+                        project_name=f"geo_level_result_all{self._rebuild_counter}")
+                except Exception:
+                    QgsMessageLog.logMessage("Network re-export failed: "
+                                             + traceback.format_exc(),
+                                             "GeoLevelPlugin", level=Qgis.Warning)
+            self._load_line_layer(files.get("lines_geojson", ""), files.get("line_style", ""),
+                                  self._lines)
+            self._load_point_layer(files.get("points_geojson", ""),
+                                   files.get("point_style", ""))
             # Push validated statuses into the layer attribute table so the
             # rule-based renderer has accurate values on first paint (the
             # builder already writes them - this only fixes leftovers).
@@ -1107,6 +1130,10 @@ class GeoLevelPlugin:
 
     def _load_line_layer(self, geojson_path: str, qml_path: str,
                          lines) -> None:
+        # Positions of the drawn network (pid -> E, N in EPSG:2039); only the
+        # DB builder path fills them (the GeoJSON fallback is self-consistent)
+        self._net_coords = {}
+        self._net_estimated = set()
         """
         Add a line layer to the QGIS project.
 
@@ -1143,6 +1170,8 @@ class GeoLevelPlugin:
 
                 builder = QGISLineLayerBuilder(layer_name="Geodetic Results")
                 built = builder.process_line_features(rows, crs="EPSG:2039")
+                self._net_coords = dict(getattr(builder, "resolved_coords", {}) or {})
+                self._net_estimated = set(getattr(builder, "estimated_ids", set()) or set())
 
                 if built is not None and built.isValid() and built.featureCount() > 0:
                     QgsMessageLog.logMessage(
@@ -1188,6 +1217,116 @@ class GeoLevelPlugin:
         self._layer = layer
         self._prepare_layer_signals(layer)
 
+    def _align_points_to_network(self, src):
+        """Point layer redrawn from the line builder's coordinates: one
+        position per point, the same one every line uses (EPSG:2039).
+        Attributes (height, status ...) are kept from *src*; points missing
+        from *src* (e.g. a PKT) are added.  Returns *src* unchanged when the
+        lines came from the GeoJSON fallback (already consistent)."""
+        coords = getattr(self, "_net_coords", None) or {}
+        if not coords:
+            return src
+        from qgis.core import (QgsVectorLayer, QgsFeature, QgsGeometry, QgsPointXY,
+                               QgsCoordinateReferenceSystem, QgsCoordinateTransform)
+        mem = QgsVectorLayer("Point?crs=EPSG:2039", "Geodetic Points", "memory")
+        prov = mem.dataProvider()
+        prov.addAttributes(src.fields().toList())
+        mem.updateFields()
+        fields = mem.fields()
+        pid_i = fields.indexOf("point_id")
+        to_itm = QgsCoordinateTransform(src.crs(), QgsCoordinateReferenceSystem("EPSG:2039"),
+                                        QgsProject.instance())
+        estimated = getattr(self, "_net_estimated", set())
+        seen, feats = set(), []
+        for f in src.getFeatures():
+            pid = str(f.attribute(pid_i)) if pid_i >= 0 else ""
+            if pid in seen:
+                continue
+            seen.add(pid)
+            nf = QgsFeature(fields)
+            nf.setAttributes(f.attributes())
+            if pid in coords:
+                nf.setGeometry(QgsGeometry.fromPointXY(QgsPointXY(*coords[pid])))
+            elif f.hasGeometry():
+                g = QgsGeometry(f.geometry())
+                try:
+                    g.transform(to_itm)
+                except Exception:
+                    pass
+                nf.setGeometry(g)
+            feats.append(nf)
+        for pid, xy in coords.items():          # e.g. a PKT the export missed
+            if pid in seen:
+                continue
+            nf = QgsFeature(fields)
+            vals = {"point_id": pid, "height": 0.0,
+                    "is_benchmark": 0 if pid in estimated else 1,
+                    "status": "PKT" if pid in estimated else "benchmark"}
+            for name, v in vals.items():
+                i = fields.indexOf(name)
+                if i >= 0:
+                    nf.setAttribute(i, v)
+            nf.setGeometry(QgsGeometry.fromPointXY(QgsPointXY(*xy)))
+            feats.append(nf)
+        prov.addFeatures(feats)
+        mem.updateExtents()
+        return mem
+
+    def _network_inconsistent_points(self, tol_m: float = 1.0) -> list:
+        """Points drawn at more than one place by the line layer (lines that
+        should meet at e.g. PKT17 end at different positions)."""
+        layer = self._results_layer()
+        if layer is None:
+            return []
+        from qgis.core import QgsCoordinateReferenceSystem, QgsCoordinateTransform
+        xf = QgsCoordinateTransform(layer.crs(), QgsCoordinateReferenceSystem("EPSG:2039"),
+                                    QgsProject.instance())
+        fi = layer.fields()
+        si, ei = fi.indexOf("start_point"), fi.indexOf("end_point")
+        if si < 0 or ei < 0:
+            return []
+        pos = {}
+        for f in layer.getFeatures():
+            g = f.geometry()
+            if g is None or g.isEmpty():
+                continue
+            try:
+                pl = g.asPolyline() or (g.asMultiPolyline() or [[]])[0]
+            except Exception:
+                continue
+            if len(pl) < 2:
+                continue
+            for pid, p in ((f.attribute(si), pl[0]), (f.attribute(ei), pl[-1])):
+                try:
+                    q = xf.transform(p)
+                except Exception:
+                    q = p
+                pos.setdefault(str(pid), []).append((q.x(), q.y()))
+        bad = []
+        for pid, ps in pos.items():
+            x0, y0 = ps[0]
+            if any(abs(x - x0) > tol_m or abs(y - y0) > tol_m for x, y in ps[1:]):
+                bad.append(pid)
+        return sorted(bad)
+
+    def _redraw_network(self) -> None:
+        """Project -> Redraw Network: draw every line and point again from the
+        whole network (one position per point)."""
+        if not self._lines:
+            QMessageBox.information(self.iface.mainWindow(), "Redraw Network",
+                                    "No lines loaded.")
+            return
+        self._rebuild_map_layers()
+        bad = self._network_inconsistent_points()
+        msg = ("Network redrawn - every point has one position."
+               if not bad else "Network redrawn; still drawn at several places: "
+               + ", ".join(bad[:10]))
+        if self.dock:
+            self.dock.log(msg, level="INFO" if not bad else "WARNING")
+        self.iface.messageBar().pushMessage("Geo Level Gravi", msg,
+                                            level=Qgis.Success if not bad else Qgis.Warning,
+                                            duration=6)
+
     def _load_point_layer(self, points_geojson_path: str, qml_path: str) -> None:
         """Load the points GeoJSON as a separate map layer with live symbology."""
         if not points_geojson_path or not os.path.exists(points_geojson_path):
@@ -1201,6 +1340,7 @@ class GeoLevelPlugin:
             )
             return
 
+        layer = self._align_points_to_network(layer)
         _apply_point_renderer(layer)
         self._add_exec_layer(layer)
         # Labels must be applied after the layer is registered in the project
@@ -1437,8 +1577,42 @@ class GeoLevelPlugin:
         self._last_parent_dir = os.path.dirname(os.path.dirname(real))
         self._restore_plan(plan)
         self._remember_project(real)
+        self._repair_split_points()
         self._auto_map_pick()
         return True
+
+    def _repair_split_points(self) -> None:
+        """A project saved by an older version may draw a point (typically a
+        PKT added in a later batch) at several places.  Redraw the network
+        once from the saved point positions when that is the case."""
+        try:
+            bad = self._network_inconsistent_points()
+        except Exception:
+            return
+        if not bad:
+            return
+        names = ", ".join(bad[:8]) + (" …" if len(bad) > 8 else "")
+        try:
+            from geolevel_db_manager import get_db_manager
+            can_redraw = get_db_manager().is_configured()
+        except Exception:
+            can_redraw = False
+        if not can_redraw:
+            msg = (f"Points drawn at several places: {names}. Connect the benchmark DB "
+                   "and use Project → Redraw Network.")
+            if self.dock:
+                self.dock.log(msg, level="WARNING")
+            return
+        self._rebuild_map_layers()
+        left = self._network_inconsistent_points()
+        msg = (f"Fixed the drawing of {names}: each point now has one position "
+               "and its lines meet there." if not left else
+               f"Redrew the network; still drawn at several places: {', '.join(left[:8])}")
+        if self.dock:
+            self.dock.log(msg, level="INFO" if not left else "WARNING")
+        self.iface.messageBar().pushMessage("Geo Level Gravi", msg,
+                                            level=Qgis.Info if not left else Qgis.Warning,
+                                            duration=8)
 
     def _open_legacy_glp(self, path: str) -> None:
         """Read an old .glp project file (no longer written).  Its GeoPackage

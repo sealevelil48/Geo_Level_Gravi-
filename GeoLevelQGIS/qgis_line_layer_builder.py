@@ -57,6 +57,8 @@ class QGISLineLayerBuilder:
     """
 
     def __init__(self, layer_name: str = "Leveling Lines"):
+        self.resolved_coords: Dict[str, Tuple[float, float]] = {}
+        self.estimated_ids: set = set()
         self.layer_name = layer_name
 
     # ------------------------------------------------------------------ #
@@ -190,7 +192,13 @@ class QGISLineLayerBuilder:
         # also through chains of unknown points (Anchor → PKT1 → PKT2 → …).   #
         # ------------------------------------------------------------------ #
         from core_logic.gis.topo_estimator import estimate_positions
+        known_ids = set(resolved_coords)
         resolved_coords.update(estimate_positions(lines, dict(resolved_coords)))
+        # One position per point for the whole network: the plugin draws the
+        # point layer from these same coordinates (EPSG:2039), so every line
+        # touching e.g. PKT17 ends exactly on the PKT17 marker.
+        self.resolved_coords = dict(resolved_coords)
+        self.estimated_ids = set(resolved_coords) - known_ids
 
         # ------------------------------------------------------------------ #
         # Pass 3 — Feature Construction                                        #

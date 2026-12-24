@@ -25,6 +25,7 @@ python tests/test_log_and_drop.py      # Log tab capture/export + drag-and-drop 
 python tests/test_plan_gpkg.py         # planning GeoPackage + 20-char project name
 # PyQGIS smoke tests (QGIS Python, offscreen): QT_QPA_PLATFORM=offscreen python tests/qgis_smoke_round3.py <file.FA0>
 #   tests/qgis_smoke_one_gpkg.py <full.FA0> <partA.FA0> <partB.FA0>
+#   tests/qgis_smoke_network.py <partA.FA0> <partB.FA0>   (fake DB: one position per point across batches)
 
 # Deploy to QGIS (Windows): mirror-copies GeoLevelQGIS/ into the default profile
 deploy.bat
@@ -99,6 +100,7 @@ Menu structure:
 │   ├── Open / Load Files or Project (.gpkg)…          (_open_files_dialog → _open_paths)
 │   ├── Save Project As (.gpkg)…                      (_save_project → _save_project_gpkg)
 │   ├── Load Project (.gpkg)…                         (_load_project → _open_project_file)
+│   ├── Redraw Network                                 (_redraw_network → _rebuild_map_layers)
 │   ├── Recent Projects ▸ (last 5 .gpkg, QSettings GeoLevelGravi/recent_projects; _remember_project)
 │   └── Project Properties…
 ├── Analysis / ניתוח
@@ -163,6 +165,9 @@ Constructor: `GeoLevelEnhancedLSADialog(lines, parent, val_results, leveling_cla
 
 ### Position estimation (`core_logic/gis/topo_estimator.py`)
 
+One position per point for the whole network. `_network_inconsistent_points()` lists points drawn at more than one place; `_repair_split_points()` redraws a project opened with such points (saved by an older version) when the DB is configured, else logs a warning pointing to Project → Redraw Network.
+
+
 One multi-source Dijkstra on measured line lengths (`_nearest_anchors`): every unknown point keeps its nearest anchor and the nearest anchor at a different position; paths never pass through another anchor. Unknown points (also chains PKT1→PKT2) are placed between the two anchors at r = d1/(d1+d2), or at the path length from a single anchor. No radius limit. O(E log V) regardless of the anchor count.
 
 ### Load pipeline & performance (`geo_level_plugin._process_files`)
@@ -170,7 +175,7 @@ One multi-source Dijkstra on measured line lengths (`_nearest_anchors`): every u
 1. `process_geodetic_data(..., parse_only=True)` — parse only; `result["parsed"]` is a pickle snapshot of the pristine lines.
 2. `_check_point_resolution` — `get_candidates_batch` (`prefetch` = one SQL per 500 names over all 6 name-key expressions + one `unnest`/`ST_DWithin` twin query), `resolve_network`, dialog rounds. `search_fn` = `db_mgr.search()` (number-only query matches `mispar_nekuda`, never the glued `mispar||ot` form).
 3. `process_geodetic_data(..., preparsed=parsed)` — full run on the snapshot (taken over, not copied) with verified names.
-4. Inside `_frozen_canvas(iface)`: line layer, point layer, `_sync_map_statuses` (edits only changed features), `_persist_to_gpkg`; one canvas refresh at the end.
+4. Inside `_frozen_canvas(iface)`: line layer **from ALL `self._lines`** (files added to an open project redraw the whole network: drawing only the new batch estimated each PKT from that batch alone, so one PKT ended up at several places), point layer **redrawn from the builder's coordinates** (`QGISLineLayerBuilder.resolved_coords` / `estimated_ids` → `_align_points_to_network`, EPSG:2039, so markers sit exactly where the lines meet), `_sync_map_statuses` (edits only changed features), `_persist_to_gpkg`; one canvas refresh at the end.
 
 `BenchmarkDBManager` keeps ONE psycopg2 connection (`_shared_connection`, autocommit) and per-session caches (`_query_cache`, `_twin_cache`, control-layer index `_layer_index`); `clear_session_cache()` resets all of them. `seed_from_qgis_layer` indexes the `נקודות בקרה` layer once (attributes only) and fetches geometry by feature id. Never add per-point SQL in loops — use `prefetch` / `prefetch_twins`.
 
